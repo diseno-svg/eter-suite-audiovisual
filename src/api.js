@@ -62,6 +62,15 @@ export const api = {
   piezas: () => req('GET', '/api/piezas'),
   crearPieza: (p) => req('POST', '/api/piezas', p),
   marcarPublicado: (id) => req('POST', `/api/piezas/${id}/publicado`),
+  albumes: () => req('GET', '/api/albumes'),
+  crearAlbum: (body) => req('POST', '/api/albumes', body),
+  revocarAlbum: (codigo) => req('DELETE', `/api/albumes/${encodeURIComponent(codigo)}`),
+  albumPublico: async (codigo) => {
+    const r = await fetch(`/api/public/album/${encodeURIComponent(codigo)}`);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `Error ${r.status}`);
+    return j;
+  },
 };
 
 

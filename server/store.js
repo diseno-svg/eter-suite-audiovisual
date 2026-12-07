@@ -8,7 +8,7 @@ const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DATA_DIR = process.env.DATA_DIR || path.join(root, 'data');
 const FILE = path.join(DATA_DIR, 'db.json');
 
-export const db = { tareas: null, piezas: null, docs: [], seq: 100, pins: null, audit: [] };
+export const db = { tareas: null, piezas: null, docs: [], albumes: [], seq: 100, pins: null, audit: [] };
 
 try {
   if (fs.existsSync(FILE)) Object.assign(db, JSON.parse(fs.readFileSync(FILE, 'utf8')));

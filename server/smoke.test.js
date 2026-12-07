@@ -224,6 +224,20 @@ try {
   const dict3 = await call('POST', '/api/studio/aprobar-dictamen', { arc: horiz.arc }, cco.token);
   assert.equal(dict3.j.doc.ruta, `${RAIZ}/Valencia/02_Material_Terminado_Studio/Organico_Redes`, 'B-roll horizontal → orgánico');
 
+  // Álbum público para alumnos: sin login, solo descarga archivos incluidos y se puede revocar.
+  const alb = await call('POST', '/api/albumes', { titulo: 'Grado Valencia TDC', arcs: [arc] }, pub.token);
+  assert.equal(alb.s, 201);
+  assert.ok(alb.j.url.startsWith('/album/'));
+  const pubAlb = await call('GET', `/api/public/album/${alb.j.codigo}`);
+  assert.equal(pubAlb.s, 200);
+  assert.equal(pubAlb.j.archivos.length, 1);
+  const dlAlb = await fetch(base + pubAlb.j.archivos[0].download_url);
+  assert.equal(dlAlb.status, 200);
+  assert.ok((dlAlb.headers.get('content-disposition') || '').includes('attachment'));
+  assert.equal((await fetch(base + `/api/public/album/${alb.j.codigo}/archivo/${horiz.arc}`)).status, 404, 'no expone archivos fuera del álbum');
+  assert.equal((await call('DELETE', `/api/albumes/${alb.j.codigo}`, null, pub.token)).s, 200);
+  assert.equal((await call('GET', `/api/public/album/${alb.j.codigo}`)).status ?? (await call('GET', `/api/public/album/${alb.j.codigo}`)).s, 404);
+
   const saved = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'db.json'), 'utf8'));
   assert.equal(saved.tareas.find((x) => x.id === t.id).estado, ESTADOS.APROBADO, 'persistido en db.json');
   assert.ok(saved.docs.some((d) => d.arc === arc), 'documento persistido');

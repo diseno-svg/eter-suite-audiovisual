@@ -5,6 +5,7 @@ import SedesView from './modules/sedes/SedesView.jsx';
 import StudioView from './modules/studio/StudioView.jsx';
 import PublicadorView from './modules/publicador/PublicadorView.jsx';
 import TorreView from './modules/torre/TorreView.jsx';
+import AlbumPublicoView from './modules/publicistas/AlbumPublicoView.jsx';
 import Login from './shared/Login.jsx';
 
 const ROUTES = [
@@ -17,6 +18,10 @@ const ROUTES = [
 const VIEWS = { '/cco/torre': TorreView, '/publicistas': PublicistasView, '/mercadeo/sedes': SedesView, '/studio': StudioView, '/publicador': PublicadorView };
 
 export default function App() {
+  if (location.pathname.startsWith('/album/')) {
+    const codigo = decodeURIComponent(location.pathname.slice('/album/'.length).split('/')[0] || '');
+    return <AlbumPublicoView codigo={codigo} />;
+  }
   const [user, setUser] = useState(getUser());
   const [path, setPath] = useState(location.pathname === '/' ? '/publicistas' : location.pathname);
   const go = (p) => { history.pushState({}, '', p); setPath(p); };

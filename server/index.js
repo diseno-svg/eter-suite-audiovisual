@@ -40,8 +40,9 @@ const sessions = new Map();
 const intentos = new Map();
 const CCO_PIN = process.env.CCO_PIN || '1234';
 const audit = db.audit;
+const albumes = Array.isArray(db.albumes) ? db.albumes : [];
 let seq = Math.max(db.seq || 100, ...piezas.map((p) => p.id), ...tareas.map((t) => t.id));
-const persist = () => { Object.assign(db, { tareas, piezas, pins, seq, audit }); save(); };
+const persist = () => { Object.assign(db, { tareas, piezas, albumes, pins, seq, audit }); save(); };
 persist();
 
 const newSession = (data) => { const t = crypto.randomBytes(16).toString('hex'); sessions.set(t, data); return t; };
@@ -319,6 +320,89 @@ app.get('/doc/:arc', conTicketOAuth, (req, res) => {
   if (!f || !fs.existsSync(f)) return res.status(404).json({ error: 'No encontrado' });
   res.type(MIME[path.extname(f).toLowerCase()] || 'application/octet-stream');
   res.sendFile(f); // soporta Range → el reproductor puede buscar dentro del video
+});
+
+// ---- Álbumes públicos para alumnos (solo lectura, sin login, sin exponer ÉTER) ----
+const SEDE_COD = { Valencia: 'VLN', Maracaibo: 'MAR', Barquisimeto: 'BRM', Charallave: 'CHL', Caracas: 'CCS', 'San Cristóbal': 'SCI', Margarita: 'PMV', CCO: 'CCO' };
+const albumVigente = (a) => a && a.activo !== false && (!a.expira_en || new Date(a.expira_en).getTime() > Date.now());
+
+app.get('/api/albumes', auth(), (req, res) => {
+  const esPub = req.user.rol === ROLES.PUBLICISTA;
+  const lista = albumes
+    .filter((a) => albumVigente(a) && (!esPub || a.sede === req.user.sede))
+    .slice().reverse()
+    .map((a) => ({ ...a, url: `/album/${a.codigo}` }));
+  res.json(lista);
+});
+
+app.post('/api/albumes', auth(), (req, res) => {
+  const { titulo, arcs, dias_vigencia = 30 } = req.body || {};
+  const ids = [...new Set((Array.isArray(arcs) ? arcs : []).map((x) => String(x || '').trim()).filter(Boolean))];
+  if (!ids.length) return res.status(400).json({ error: 'Selecciona al menos un archivo para el álbum de alumnos.' });
+  const esPub = req.user.rol === ROLES.PUBLICISTA;
+  const docs = ids.map((id) => svc.getDoc(id)).filter((d) => d && (!esPub || (d.sede === req.user.sede && d.seccion !== 'terminado')));
+  if (docs.length !== ids.length) return res.status(404).json({ error: 'Uno o más archivos no existen o no pertenecen a tu sede.' });
+
+  const sede = docs[0].sede || req.user.sede || 'IDEA';
+  const curso = docs[0].curso || 'Institucional';
+  const fecha = new Date().toISOString().slice(0, 10);
+  const dias = Math.min(180, Math.max(1, Number(dias_vigencia) || 30));
+  const codigo = `${SEDE_COD[sede] || 'IDEA'}-${String(curso).replace(/[^A-Z0-9]/gi, '').toUpperCase().slice(0, 8)}-${fecha.replace(/-/g, '')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+  const album = {
+    codigo,
+    titulo: String(titulo || `${curso} · ${sede}`).trim().slice(0, 100),
+    sede,
+    curso,
+    fecha,
+    arcs: ids,
+    creado_por: req.user.nombre,
+    creado_en: new Date().toISOString(),
+    expira_en: new Date(Date.now() + dias * 86400 * 1000).toISOString(),
+    activo: true,
+  };
+  albumes.push(album);
+  audit.push({ ts: album.creado_en, user: req.user.nombre, accion: 'album_alumnos_creado', codigo, archivos: ids.length });
+  persist();
+  res.status(201).json({ ...album, url: `/album/${codigo}` });
+});
+
+app.delete('/api/albumes/:codigo', auth(), (req, res) => {
+  const a = albumes.find((x) => x.codigo === req.params.codigo);
+  if (!a) return res.status(404).json({ error: 'Álbum no encontrado' });
+  if (req.user.rol === ROLES.PUBLICISTA && a.sede !== req.user.sede) return res.status(403).json({ error: 'Sin permiso' });
+  a.activo = false;
+  audit.push({ ts: new Date().toISOString(), user: req.user.nombre, accion: 'album_alumnos_revocado', codigo: a.codigo });
+  persist();
+  res.json({ ok: true });
+});
+
+app.get('/api/public/album/:codigo', (req, res) => {
+  const a = albumes.find((x) => x.codigo === req.params.codigo);
+  if (!albumVigente(a)) return res.status(404).json({ error: 'Este enlace de álbum no existe o ha expirado.' });
+  const archivos = a.arcs.map((arc) => svc.getDoc(arc)).filter(Boolean).map((d) => ({
+    arc: d.arc,
+    nombre: d.nombre_final || d.archivo,
+    tipo: d.tipo_archivo || (/^video\//.test(d.mimetype || '') ? 'Videos' : 'Fotos'),
+    mimetype: d.mimetype || 'application/octet-stream',
+    bytes: d.bytes || 0,
+    url: `/api/public/album/${encodeURIComponent(a.codigo)}/archivo/${encodeURIComponent(d.arc)}`,
+    download_url: `/api/public/album/${encodeURIComponent(a.codigo)}/archivo/${encodeURIComponent(d.arc)}?dl=1`,
+  }));
+  res.json({ codigo: a.codigo, titulo: a.titulo, sede: a.sede, curso: a.curso, fecha: a.fecha, expira_en: a.expira_en, archivos });
+});
+
+app.get('/api/public/album/:codigo/archivo/:arc', (req, res) => {
+  const a = albumes.find((x) => x.codigo === req.params.codigo);
+  if (!albumVigente(a) || !a.arcs.includes(req.params.arc)) return res.status(404).json({ error: 'Archivo no disponible en este álbum.' });
+  const d = svc.getDoc(req.params.arc);
+  const f = svc.rutaFisica(req.params.arc);
+  if (!d || !f || !fs.existsSync(f)) return res.status(404).json({ error: 'Archivo no encontrado' });
+  res.type(MIME[path.extname(f).toLowerCase()] || d.mimetype || 'application/octet-stream');
+  if (req.query.dl === '1') {
+    const safeName = String(d.nombre_final || d.archivo || d.arc).replace(/["\r\n]/g, '_');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+  }
+  res.sendFile(f);
 });
 
 const here = path.dirname(fileURLToPath(import.meta.url));
