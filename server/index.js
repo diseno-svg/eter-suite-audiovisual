@@ -11,7 +11,7 @@ import { seedTareas, seedPiezas, REFS } from './seed.js';
 import { PUBLICISTA_SEDE } from '../shared/itinerario.js';
 import { db, save } from './store.js';
 import { planArchivo, normCurso, ErrorRepo } from './repositorio.js';
-import { analizarDoc, destinoPara } from './analisis.js';
+import { analizarDoc, analizarVisualLive, destinoPara } from './analisis.js';
 
 const app = express();
 app.use(cors());
@@ -218,11 +218,12 @@ app.post('/api/studio/aprobar', auth([ROLES.CCO]), async (req, res) => {
   } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
 });
 
-// Dictamen técnico (sugiere estrellas, etiquetas y destino). No modifica la calificación; guarda dictamen y etiquetas.
-app.post('/api/studio/analizar', auth([ROLES.CCO]), (req, res) => {
+// Dictamen IA (usa Gemini Vision si GEMINI_API_KEY está configurado; si no, heurístico técnico).
+app.post('/api/studio/analizar', auth([ROLES.CCO]), async (req, res) => {
   const src = svc.getDoc(req.body.arc);
   if (!src || src.seccion === 'terminado') return res.status(404).json({ error: 'Documento no válido' });
-  const a = analizarDoc(src, svc.rutaFisica(src.arc));
+  const ruta = svc.rutaFisica(src.arc);
+  const a = process.env.GEMINI_API_KEY ? await analizarVisualLive(src, ruta) : analizarDoc(src, ruta);
   svc.setAnalisis(src.arc, a);
   res.json(a);
 });
@@ -232,7 +233,8 @@ app.post('/api/studio/aprobar-dictamen', auth([ROLES.CCO]), async (req, res) => 
   try {
     const src = svc.getDoc(req.body.arc);
     if (!src || src.seccion === 'terminado') return res.status(404).json({ error: 'Documento origen no válido' });
-    const a = analizarDoc(src, svc.rutaFisica(src.arc));
+    const ruta = svc.rutaFisica(src.arc);
+    const a = src.analisis_ia || (process.env.GEMINI_API_KEY ? await analizarVisualLive(src, ruta) : analizarDoc(src, ruta));
     svc.setAnalisis(src.arc, a);
     const estrellas = src.estrellas_calidad ?? a.estrellas_sugeridas;
     if (!estrellasValidas(estrellas)) return res.status(400).json({ error: 'El dictamen no pudo sugerir calificación: califica manualmente.' });

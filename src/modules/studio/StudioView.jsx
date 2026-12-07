@@ -36,6 +36,7 @@ export default function StudioView() {
   const [archivo, setArchivo] = useState(null);
   const [destino, setDestino] = useState('Pauta_Meta_Ads');
   const [dictamen, setDictamen] = useState(null);
+  const [analizando, setAnalizando] = useState(false);
 
   const cargar = () => api.entregas().then((l) => setDocs(l.filter((d) => d.seccion !== 'terminado')));
   useEffect(() => { cargar(); api.referencias().then(setRefs); }, []);
@@ -51,8 +52,11 @@ export default function StudioView() {
     analizar(d.arc);
   };
   const analizar = (arc) => run(async () => {
-    const a = await api.analizar(arc);
-    setDictamen({ arc, ...a });
+    setAnalizando(true);
+    try {
+      const a = await api.analizar(arc);
+      setDictamen({ arc, ...a });
+    } finally { setAnalizando(false); }
   });
   // El destino sigue al dictamen: calificación humana si existe (si no, la sugerida) + orientación.
   const estEfectivas = sel?.estrellas_calidad || dictamen?.estrellas_sugeridas || null;
@@ -130,10 +134,20 @@ export default function StudioView() {
             {sel && <div className="calif"><b>Calidad</b><Estrellas grande n={sel.estrellas_calidad || 0} onChange={(n) => calificar(sel.arc, n)} /></div>}
             {sel && <div className="dictamen">
               <div className="row">
-                <button onClick={() => analizar(sel.arc)}>🤖 Analizar y Clasificar con IA</button>
-                <span className="etq crudo" title={dictamen?.aviso}>Dictamen técnico · metadatos</span>
+                <button disabled={analizando} onClick={() => analizar(sel.arc)}>{analizando ? '⏳ Analizando…' : '🤖 Analizar y Clasificar con IA'}</button>
+                <span className={`etq ${dictamen?.reconocimiento_visual ? 'entrega' : 'crudo'}`} title={dictamen?.aviso}>
+                  {dictamen?.reconocimiento_visual ? '🤖 Gemini Vision' : 'Dictamen técnico · metadatos'}
+                </span>
               </div>
               {dictamen?.arc === sel.arc && <>
+                {dictamen.reconocimiento_visual?.resumen && (
+                  <div style={{ marginTop: 6 }}>
+                    <b>👁️ IA Visual:</b> {dictamen.reconocimiento_visual.resumen}
+                    {dictamen.reconocimiento_visual.elementos?.length > 0 && (
+                      <div className="mut">Elementos: {dictamen.reconocimiento_visual.elementos.join(' · ')}</div>
+                    )}
+                  </div>
+                )}
                 <div className="mut" style={{ marginTop: 6 }}>
                   {dictamen.formato.ancho ? `${dictamen.formato.ancho}×${dictamen.formato.alto} · ${dictamen.formato.orientacion} · ${dictamen.formato.resolucion}` : 'Resolución no disponible'}
                   {dictamen.formato.duracion_s ? ` · ${Math.round(dictamen.formato.duracion_s)} s` : ''}

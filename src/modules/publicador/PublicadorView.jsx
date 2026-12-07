@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../../api.js';
 
-const DIAS = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie'];
+const DIAS = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
 
 export default function PublicadorView() {
   const [piezas, setPiezas] = useState([]);

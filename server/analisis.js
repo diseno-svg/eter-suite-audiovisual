@@ -142,8 +142,91 @@ export function analizarDoc(doc, rutaFisica) {
   };
 }
 
-/** Punto de integración del motor visual real. */
-export async function analizarVisualLive() {
-  throw new Error('live: conectar Gemini Vision (frames del video / imagen) para reconocimiento visual');
+/** Motor visual real con Gemini Vision (REST nativo de Node 22, sin dependencias externas).
+ * Si existe GEMINI_API_KEY y el archivo cabe en inline_data (<= 15 MB), analiza visualmente
+ * aeronaves, hangares, uniformes, nitidez y luz, y fusiona el resultado con el dictamen técnico.
+ * Si no hay GEMINI_API_KEY o falla la llamada, devuelve el dictamen heurístico sin romper el flujo.
+ */
+const MAX_INLINE_BYTES = 15 * 1024 * 1024;
+const VISION_PROMPT = `Eres director creativo de IDEA (Instituto de Especialidades Aeronáuticas).
+Analiza esta imagen o video de aviación y responde SOLO un JSON válido (sin markdown ni texto extra) con este esquema exacto:
+{
+  "resumen": "1 oración breve describiendo qué se ve",
+  "elementos": ["lista corta de elementos detectados: ej. aeronave, cabina, hangar, uniforme navy, aula, dron, instructor"],
+  "luz": "buena | regular | baja",
+  "nitidez": "alta | media | baja",
+  "estrellas": 4,
+  "etiquetas": ["3 a 5 etiquetas en minúsculas sin # ni espacios"],
+  "razon_visual": "1 oración justificando la calificación para pauta publicitaria"
+}
+Regla de estrellas: 5 = nivel comercial/anuncio Meta Ads; 4 = muy bueno apto pauta; 3 = orgánico/redes; 1-2 = borroso, oscuro o no usable.`;
+
+export async function analizarVisualLive(doc, rutaFisica, baseDictamen = null) {
+  const base = baseDictamen || analizarDoc(doc, rutaFisica);
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey || !rutaFisica || !fs.existsSync(rutaFisica)) return base;
+
+  const stat = fs.statSync(rutaFisica);
+  if (!stat.size || stat.size > MAX_INLINE_BYTES) {
+    return { ...base, aviso: `${base.aviso} (Archivo > 15 MB: omitido análisis inline Gemini Vision).` };
+  }
+
+  const model = (process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash').trim();
+  const mime = doc.mimetype || (doc.tipo_archivo === 'Fotos' ? 'image/jpeg' : 'video/mp4');
+  const b64 = fs.readFileSync(rutaFisica).toString('base64');
+
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{
+          parts: [
+            { text: `${VISION_PROMPT}\nContexto: Sede ${doc.sede || 'IDEA'}, Curso ${doc.curso || 'Institucional'}, Tipo ${doc.tipo_archivo || 'Video'}.` },
+            { inline_data: { mime_type: mime, data: b64 } },
+          ],
+        }],
+        generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
+      }),
+    });
+    if (!r.ok) throw new Error(`Gemini HTTP ${r.status}`);
+    const data = await r.json();
+    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const clean = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+    const vis = JSON.parse(clean);
+
+    const estVis = Number.isInteger(Number(vis.estrellas)) ? Math.min(5, Math.max(1, Number(vis.estrellas))) : null;
+    const estFinal = estVis != null && base.estrellas_sugeridas != null
+      ? Math.round((estVis * 0.65) + (base.estrellas_sugeridas * 0.35))
+      : (estVis ?? base.estrellas_sugeridas);
+    const destino = estFinal == null ? base.destino_sugerido : destinoPara(estFinal, base.formato.orientacion);
+    const extraTags = Array.isArray(vis.etiquetas)
+      ? vis.etiquetas.map((t) => String(t).toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 28)).filter(Boolean)
+      : [];
+    const razones = [
+      ...base.razones,
+      vis.razon_visual ? `IA Visual (${model}): ${vis.razon_visual}` : null,
+      vis.luz || vis.nitidez ? `Luz: ${vis.luz || '—'} · Nitidez: ${vis.nitidez || '—'}` : null,
+    ].filter(Boolean);
+
+    return {
+      ...base,
+      motor: `gemini-vision (${model})`,
+      estrellas_sugeridas: estFinal,
+      destino_sugerido: destino,
+      etiquetas: [...new Set([...base.etiquetas, ...extraTags])],
+      razones,
+      reconocimiento_visual: {
+        resumen: String(vis.resumen || ''),
+        elementos: Array.isArray(vis.elementos) ? vis.elementos.slice(0, 8) : [],
+        luz: vis.luz || null,
+        nitidez: vis.nitidez || null,
+      },
+      aviso: `Análisis visual completado con Gemini Vision (${model}) + metadatos técnicos del archivo.`,
+    };
+  } catch (err) {
+    return { ...base, aviso: `${base.aviso} (Fallback heurístico: ${err.message})` };
+  }
 }
 

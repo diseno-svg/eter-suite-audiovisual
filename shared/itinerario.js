@@ -1,5 +1,5 @@
 // Itinerario oficial de Producción · 30 nov 2026 – 10 ene 2027 (datos del CCO).
-const AV = 'Aaron Vargas', ML = 'María Leal', OR = 'Oriana', VA = 'Valentina', MM = 'Michelle Marín',
+const AV = 'Aaron Vargas', ML = 'María Leal', OR = 'Oriana', VA = 'Valentina Aranguren', MM = 'Michel Marín',
   AG = 'Ashley Gómez', NV = 'Nevir Velasquez', SB = 'Salomón Beltrán', CCO = 'CCO';
 const SC = 'San Cristóbal', MA = 'Maracaibo', CA = 'Caracas', BA = 'Barquisimeto', VL = 'Valencia', CH = 'Charallave', MG = 'Margarita';
 const NAV = 'Video de Navidad';
@@ -43,5 +43,12 @@ const CODIGO = { Inglés: 'ING', Especial: 'ESPECIAL' };
 export const ITINERARIO_OFICIAL = FILAS.map(([fecha, curso, sede, publicista, titulo]) =>
   ({ fecha, curso: CODIGO[curso] || curso, sede, publicista, ...(titulo ? { titulo } : {}) }));
 
-// Publicista titular por sede (para mostrar el nombre en el login por PIN).
-export const PUBLICISTA_SEDE = Object.fromEntries(FILAS.filter((f) => f[2] !== 'CCO').map((f) => [f[2], f[3]]));
+// Publicistas titulares por sede (soporta múltiples publicistas por sede, p. ej. Caracas).
+export const PUBLICISTA_SEDE = Object.fromEntries(
+  Object.entries(
+    FILAS.filter((f) => f[2] !== 'CCO').reduce((acc, f) => {
+      (acc[f[2]] ||= new Set()).add(f[3]);
+      return acc;
+    }, {}),
+  ).map(([sede, set]) => [sede, [...set].join(' / ')]),
+);
