@@ -1,0 +1,335 @@
+﻿import express from 'express';
+import cors from 'cors';
+import multer from 'multer';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
+import { SEDES, CURSOS, ESTADOS, ROLES } from '../shared/constants.js';
+import * as svc from './services.js';
+import { seedTareas, seedPiezas, REFS } from './seed.js';
+import { PUBLICISTA_SEDE } from '../shared/itinerario.js';
+import { db, save } from './store.js';
+import { planArchivo, normCurso, ErrorRepo } from './repositorio.js';
+import { analizarDoc, destinoPara } from './analisis.js';
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4 * 1024 ** 3 } });
+
+// ---- Estado persistente (db.json; reemplazar por Cloud SQL / Airtable en live) ----
+const claveEv = (t) => `${t.corte}|${t.curso}|${t.sede}|${t.titulo || ''}`;
+const semilla = seedTareas();
+let tareas;
+if (db.tareas) {
+  // Conserva lo guardado (estados, entregas); añade eventos nuevos del itinerario y refresca nombres.
+  tareas = db.tareas;
+  const porClave = new Map(tareas.map((t) => [claveEv(t), t]));
+  let maxId = Math.max(0, ...tareas.map((t) => t.id));
+  for (const s of semilla) {
+    const ex = porClave.get(claveEv(s));
+    if (ex) { if (ex.publicista) ex.publicista = s.publicista; } else tareas.push({ ...s, id: ++maxId });
+  }
+} else tareas = semilla;
+const piezas = db.piezas || seedPiezas();
+const pinsDemo = Object.fromEntries(SEDES.map((s, i) => [s, String(1111 * ((i % 9) + 1)).slice(0, 4)])); // demo
+const pins = { ...pinsDemo, ...(db.pins || {}) };
+const emailsSede = { 'carlos.mendoza@gmail.com': { nombre: 'Michelle Marín', sede: 'Valencia' } };
+const sessions = new Map();
+const intentos = new Map();
+const CCO_PIN = process.env.CCO_PIN || '1234';
+const audit = db.audit;
+let seq = Math.max(db.seq || 100, ...piezas.map((p) => p.id), ...tareas.map((t) => t.id));
+const persist = () => { Object.assign(db, { tareas, piezas, pins, seq, audit }); save(); };
+persist();
+
+const newSession = (data) => { const t = crypto.randomBytes(16).toString('hex'); sessions.set(t, data); return t; };
+const auth = (roles) => (req, res, next) => {
+  const s = sessions.get((req.headers.authorization || '').replace('Bearer ', ''));
+  if (!s) return res.status(401).json({ error: 'No autenticado' });
+  if (roles && !roles.includes(s.rol)) return res.status(403).json({ error: 'Sin permiso' });
+  req.user = s; next();
+};
+
+// ---- Auth ----
+app.post('/api/auth/login', (req, res) => {
+  const { sede, pin, email } = req.body || {};
+  const key = email || sede;
+  const n = intentos.get(key) || 0;
+  if (n >= 5) return res.status(429).json({ error: 'Demasiados intentos. Pide a CCO rotar el PIN.' });
+  let user;
+  if (email) user = emailsSede[String(email).toLowerCase()] && { ...emailsSede[String(email).toLowerCase()], rol: ROLES.PUBLICISTA };
+  else if (sede === 'CCO' && pin === CCO_PIN) user = { nombre: 'CCO Central', sede: 'Todas las Sedes', cargo: 'CCO Central (Todas las Sedes)', rol: ROLES.CCO };
+  else if (SEDES.includes(sede) && pins[sede] === pin) user = { nombre: PUBLICISTA_SEDE[sede] || `Publicista ${sede}`, sede, rol: ROLES.PUBLICISTA };
+  if (!user) { intentos.set(key, n + 1); return res.status(401).json({ error: 'Credenciales inválidas' }); }
+  intentos.delete(key);
+  res.json({ token: newSession(user), user });
+});
+app.post('/api/admin/pin', auth([ROLES.CCO]), (req, res) => {
+  const { sede, pin } = req.body;
+  if (!SEDES.includes(sede) || !/^\d{4}$/.test(pin)) return res.status(400).json({ error: 'sede/pin inválidos' });
+  pins[sede] = pin; intentos.delete(sede); persist(); res.json({ ok: true });
+});
+
+// ---- Tareas (visión túnel: publicista solo ve su sede) ----
+app.get('/api/tareas', auth(), (req, res) => {
+  const sede = req.user.rol === ROLES.PUBLICISTA ? req.user.sede : req.query.sede;
+  res.json(tareas.filter((t) => !sede || t.sede === sede));
+});
+const SEDES_TAREA = [...SEDES, 'CCO']; // CCO = eventos nacionales (p. ej. Video de Navidad)
+const FECHA_OK = /^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2})?$/;
+/** Valida y normaliza los campos editables de una tarea; devuelve { error } o { datos }. */
+function validarTarea(b, { parcial }) {
+  const d = {};
+  if (!parcial || b.sede !== undefined) { if (!SEDES_TAREA.includes(b.sede)) return { error: 'Sede inválida' }; d.sede = b.sede; }
+  if (!parcial || b.curso !== undefined) { if (!CURSOS.includes(b.curso)) return { error: 'Curso inválido' }; d.curso = b.curso; }
+  if (b.titulo !== undefined) d.titulo = String(b.titulo).trim().slice(0, 100);
+  if (!parcial && !b.corte) return { error: 'La fecha de entrega es obligatoria (sin fecha la tarea no aparece en el itinerario)' };
+  if (b.corte !== undefined) {
+    if (b.corte && !FECHA_OK.test(b.corte)) return { error: 'Fecha inválida (AAAA-MM-DD)' };
+    d.corte = String(b.corte).replace('T', ' ');
+  }
+  if (!parcial || b.shots !== undefined) {
+    const shots = Array.isArray(b.shots) ? b.shots.map((s) => String(s).trim()).filter(Boolean) : null;
+    // Shot List opcional: vacío, o entre 3 y 5 planos (los eventos del itinerario real no traen guion).
+    if (!shots || shots.length > 5 || (shots.length > 0 && shots.length < 3)) return { error: 'Shot List: déjalo vacío o escribe de 3 a 5 planos' };
+    d.shots = shots;
+  }
+  if (b.ref !== undefined) d.ref = String(b.ref);
+  return { datos: d };
+}
+app.post('/api/tareas', auth([ROLES.CCO]), (req, res) => {
+  const v = validarTarea(req.body, { parcial: false });
+  if (v.error) return res.status(400).json({ error: v.error });
+  const t = { id: ++seq, titulo: '', corte: '', ref: '', ...v.datos, estado: ESTADOS.PENDIENTE, feedback: '' };
+  tareas.push(t);
+  audit.push({ ts: new Date().toISOString(), user: req.user.nombre, tarea_id: t.id, accion: 'tarea_creada' });
+  persist(); res.status(201).json(t);
+});
+app.patch('/api/tareas/:id', auth([ROLES.CCO]), (req, res) => {
+  const t = tareas.find((x) => x.id === Number(req.params.id));
+  if (!t) return res.status(404).json({ error: 'Tarea no existe' });
+  const v = validarTarea(req.body, { parcial: true });
+  if (v.error) return res.status(400).json({ error: v.error });
+  Object.assign(t, v.datos);
+  audit.push({ ts: new Date().toISOString(), user: req.user.nombre, tarea_id: t.id, accion: 'tarea_editada', campos: Object.keys(v.datos) });
+  persist(); res.json(t);
+});
+// Elimina la tarea del itinerario. Los archivos ya subidos NO se borran: siguen en El Repositorio.
+app.delete('/api/tareas/:id', auth([ROLES.CCO]), (req, res) => {
+  const i = tareas.findIndex((x) => x.id === Number(req.params.id));
+  if (i < 0) return res.status(404).json({ error: 'Tarea no existe' });
+  const [t] = tareas.splice(i, 1);
+  audit.push({ ts: new Date().toISOString(), user: req.user.nombre, tarea_id: t.id, accion: 'tarea_eliminada', detalle: `${t.curso} · ${t.sede} · ${t.corte}`, arcs: t.arcs || [] });
+  persist(); res.json({ ok: true, arcs_conservados: t.arcs || [] });
+});
+
+// ---- Contratos de integración ----
+app.post('/api/repositorio/upload', auth(), upload.array('files', 20), async (req, res) => {
+  try {
+    // Con tarea_id: entrega de una tarea. Sin él: carga libre (curso obligatorio; Institucional = General).
+    let t = tareas.find((x) => x.id === Number(req.body.tarea_id));
+    if (req.body.tarea_id && !t) return res.status(404).json({ error: 'Tarea no existe' });
+    if (!t) {
+      if (!normCurso(req.body.curso)) return res.status(400).json({ error: 'Curso inválido' });
+      const sedeLibre = req.user.rol === ROLES.CCO ? req.body.sede : req.user.sede;
+      t = { id: 0, sede: sedeLibre, curso: req.body.curso };
+    }
+    if (req.user.rol === ROLES.PUBLICISTA && t.sede !== req.user.sede) return res.status(403).json({ error: 'Otra sede' });
+    if (!req.files?.length) return res.status(400).json({ error: 'Sin archivos' });
+    // Flujo A (con tarea): pieza final de la sede → Entregas_Sede. Flujo B (sin tarea): crudo/B-roll → 01_Crudo_Bruto.
+    const seccion = t.id ? 'entrega' : 'crudo';
+    // Validar TODO antes de escribir nada (ruta, formato, curso, tipo declarado vs. real).
+    for (const f of req.files) {
+      const plan = planArchivo({ sede: t.sede, curso: t.curso, originalname: f.originalname, seccion });
+      const declarado = { Video: 'Videos', Foto: 'Fotos' }[req.body.tipo];
+      if (declarado && declarado !== plan.tipo_archivo) return res.status(400).json({ error: `"${plan.original}" no es ${req.body.tipo}` });
+    }
+    const docs = [];
+    for (const f of req.files) {
+      docs.push(await svc.repositorioUpload({
+        buffer: f.buffer, originalname: f.originalname, mimetype: f.mimetype, seccion, sede: t.sede, curso: t.curso,
+        campos: { creador: req.user.nombre, tarea_id: t.id || null, nota: (req.body.nota || '').slice(0, 300) },
+      }));
+    }
+    // Material final: si está ligado a un evento, queda registrado y entregado directo (sin ciclo de rechazo).
+    if (t.id) {
+      t.arcs = [...new Set([...(t.arcs || []), ...docs.map((d) => d.arc)])];
+      t.estado = ESTADOS.APROBADO; t.feedback = '';
+      try { await svc.airtableTareaStatus({ tarea_id: t.id, estado: t.estado, arc: t.arcs }); } catch (e) { console.error(e.message); }
+    }
+    persist();
+    res.status(201).json({ docs });
+  } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
+});
+
+// ---- Studio: pieza terminada aprobada → 02_Material_Terminado_Studio/{destino} ----
+/** Registra la pieza en el Publicador (una sola vez por documento) y deja rastro en la bitácora. */
+function registrarPieza(doc, { usuario, titulo, copy, tags, sede, destino }) {
+  const existente = piezas.find((p) => p.arc === doc.arc);
+  if (existente) return existente;
+  const p = { id: ++seq, arc: doc.arc, titulo: titulo || `${doc.curso} · ${sede}`, dia: 0, hora: '18:30', copy: copy || 'Copy pendiente.',
+    tags: tags || `#IDEA #Aviación #${doc.curso}`, destino, sede, publicado: null };
+  piezas.push(p);
+  audit.push({ ts: new Date().toISOString(), user: usuario, pieza: doc.arc, accion: 'terminado_aprobado', destino });
+  persist();
+  return p;
+}
+app.post('/api/studio/terminado', auth([ROLES.CCO]), upload.single('file'), async (req, res) => {
+  try {
+    const { sede, curso, destino, titulo, copy, tags } = req.body;
+    const estrellas = Number(req.body.estrellas);
+    if (!req.file) return res.status(400).json({ error: 'Falta el archivo terminado' });
+    if (!Number.isInteger(estrellas) || estrellas < 1 || estrellas > 5) return res.status(400).json({ error: 'Estrellas de calidad: 1 a 5' });
+    const doc = await svc.repositorioUpload({
+      buffer: req.file.buffer, originalname: req.file.originalname, mimetype: req.file.mimetype, seccion: 'terminado',
+      sede, curso, destino, estrellas, campos: { creador: req.user.nombre, aprobado_por: req.user.nombre },
+    });
+    const r = registrarPieza(doc, { usuario: req.user.nombre, titulo, copy, tags, sede, destino });
+    res.status(201).json({ doc, pieza: r });
+  } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
+});
+
+// Copia un documento del Repositorio a 02_Material_Terminado_Studio/{destino} y lo registra como pieza.
+async function aprobarDocumento(src, { destino, estrellas, usuario, titulo, copy, tags, dictamen = false }) {
+  const fisica = svc.rutaFisica(src.arc);
+  if (!fisica || !fs.existsSync(fisica)) throw new ErrorRepo('Archivo origen no encontrado en disco');
+  const doc = await svc.repositorioUpload({
+    buffer: fs.readFileSync(fisica), originalname: src.nombre_original_origen || src.nombre_final, mimetype: src.mimetype,
+    seccion: 'terminado', sede: src.sede, curso: src.curso, destino, estrellas,
+    campos: { creador: src.creador, aprobado_por: usuario, origen_arc: src.arc, origen_seccion: src.seccion, etiquetas: src.etiquetas || [], dictamen_ia: dictamen },
+  });
+  if (src.estrellas_calidad == null) svc.setEstrellas(src.arc, estrellas, dictamen ? 'ia' : 'humano');
+  const pieza = registrarPieza(doc, { usuario, titulo, copy, tags: tags || (src.etiquetas?.length ? src.etiquetas.map((e) => `#${e}`).join(' ') : undefined), sede: src.sede, destino });
+  return { doc, pieza };
+}
+const estrellasValidas = (n) => Number.isInteger(n) && n >= 1 && n <= 5;
+
+// Aprobar para Meta Ads u Orgánico una entrega de pauta o un crudo ya en El Repositorio.
+app.post('/api/studio/aprobar', auth([ROLES.CCO]), async (req, res) => {
+  try {
+    const { arc, destino, titulo, copy, tags } = req.body;
+    const src = svc.getDoc(arc);
+    if (!src || src.seccion === 'terminado') return res.status(404).json({ error: 'Documento origen no válido' });
+    const estrellas = Number(req.body.estrellas ?? src.estrellas_calidad);
+    if (!estrellasValidas(estrellas)) return res.status(400).json({ error: 'Califica de 1 a 5 estrellas antes de aprobar' });
+    res.status(201).json(await aprobarDocumento(src, { destino, estrellas, usuario: req.user.nombre, titulo, copy, tags }));
+  } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
+});
+
+// Dictamen técnico (sugiere estrellas, etiquetas y destino). No modifica la calificación; guarda dictamen y etiquetas.
+app.post('/api/studio/analizar', auth([ROLES.CCO]), (req, res) => {
+  const src = svc.getDoc(req.body.arc);
+  if (!src || src.seccion === 'terminado') return res.status(404).json({ error: 'Documento no válido' });
+  const a = analizarDoc(src, svc.rutaFisica(src.arc));
+  svc.setAnalisis(src.arc, a);
+  res.json(a);
+});
+
+// Aprobar dictamen IA en un clic: calificación humana si existe (si no, la sugerida) → destino óptimo → aprobado.
+app.post('/api/studio/aprobar-dictamen', auth([ROLES.CCO]), async (req, res) => {
+  try {
+    const src = svc.getDoc(req.body.arc);
+    if (!src || src.seccion === 'terminado') return res.status(404).json({ error: 'Documento origen no válido' });
+    const a = analizarDoc(src, svc.rutaFisica(src.arc));
+    svc.setAnalisis(src.arc, a);
+    const estrellas = src.estrellas_calidad ?? a.estrellas_sugeridas;
+    if (!estrellasValidas(estrellas)) return res.status(400).json({ error: 'El dictamen no pudo sugerir calificación: califica manualmente.' });
+    const destino = destinoPara(estrellas, a.formato.orientacion);
+    const r = await aprobarDocumento(svc.getDoc(src.arc), { destino, estrellas, usuario: req.user.nombre, titulo: req.body.titulo, copy: req.body.copy, dictamen: true });
+    res.status(201).json({ ...r, dictamen: { estrellas, destino, razones: a.razones } });
+  } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
+});
+// Calidad del material (1-5), asignada por CCO.
+app.post('/api/repositorio/:arc/estrellas', auth([ROLES.CCO]), (req, res) => {
+  const n = Number(req.body.estrellas);
+  if (!Number.isInteger(n) || n < 1 || n > 5) return res.status(400).json({ error: 'Estrellas: 1 a 5' });
+  const d = svc.setEstrellas(req.params.arc, n);
+  d ? res.json(d) : res.status(404).json({ error: 'No existe' });
+});
+
+app.post('/api/airtable/tarea-status', auth(), async (req, res) => {
+  const { tarea_id, estado, feedback, arc } = req.body;
+  const t = tareas.find((x) => x.id === Number(tarea_id));
+  if (!t) return res.status(404).json({ error: 'Tarea no existe' });
+  if (!Object.values(ESTADOS).includes(estado)) return res.status(400).json({ error: 'Estado inválido' });
+  const esPub = req.user.rol === ROLES.PUBLICISTA;
+  if (esPub && (t.sede !== req.user.sede || estado !== ESTADOS.EN_REVISION)) return res.status(403).json({ error: 'Transición no permitida' });
+  if ([ESTADOS.CORREGIR, ESTADOS.RECHAZADO].includes(estado) && !feedback?.trim()) return res.status(400).json({ error: 'Indica el motivo (feedback obligatorio)' });
+  t.estado = estado;
+  t.feedback = [ESTADOS.CORREGIR, ESTADOS.RECHAZADO].includes(estado) ? feedback : '';
+  if (arc) t.arcs = [...(t.arcs || []), ...[].concat(arc)];
+  try { await svc.airtableTareaStatus({ tarea_id: t.id, estado, arc }); } catch (e) { return res.status(502).json({ error: e.message }); }
+  audit.push({ ts: new Date().toISOString(), user: req.user.nombre, tarea_id: t.id, estado });
+  persist();
+  res.json(t);
+});
+
+app.post('/api/mentor/guion', auth([ROLES.CCO]), async (req, res) => {
+  try { res.json(await svc.mentorGuion(req.body)); } catch (e) { res.status(502).json({ error: e.message }); }
+});
+app.post('/api/higgsfield/generate', auth([ROLES.CCO]), async (req, res) => {
+  if (!req.body.prompt?.trim()) return res.status(400).json({ error: 'prompt requerido' });
+  try { res.json(await svc.higgsfieldGenerate(req.body)); } catch (e) { res.status(502).json({ error: e.message }); }
+});
+
+// ---- Piezas finales / publicador manual ----
+app.get('/api/piezas', auth([ROLES.CCO]), (_q, res) => res.json(piezas));
+app.post('/api/piezas', auth([ROLES.CCO]), (req, res) => {
+  const p = { id: ++seq, arc: svc.newArc(), ...req.body, publicado: null };
+  piezas.push(p); persist(); res.status(201).json(p);
+});
+app.post('/api/piezas/:id/publicado', auth([ROLES.CCO]), (req, res) => {
+  const p = piezas.find((x) => x.id === Number(req.params.id));
+  if (!p) return res.status(404).json({ error: 'No existe' });
+  if (!p.publicado) p.publicado = { por: req.user.nombre, fecha: new Date().toISOString() };
+  audit.push({ ts: p.publicado.fecha, user: req.user.nombre, pieza: p.arc, accion: 'publicado' });
+  persist();
+  res.json(p);
+});
+app.get('/api/entregas', auth(), (req, res) => {
+  const pub = req.user.rol === ROLES.PUBLICISTA;
+  res.json(svc.listDocs(pub ? req.user.sede : req.query.sede, { incluirTerminados: !pub }));
+});
+app.get('/api/referencias', auth(), (_q, res) => res.json(REFS));
+app.get('/api/audit', auth([ROLES.CCO]), (_q, res) => res.json(audit));
+
+// Visor de documentos /doc/ARC-... (mock del Repositorio). <video>/<img> no pueden enviar cabeceras,
+// por eso se acepta un ticket temporal (?t=) emitido a un usuario autenticado para ese documento.
+const tickets = new Map(); // token -> { arc, exp }
+app.post('/api/repositorio/:arc/ticket', auth(), (req, res) => {
+  const d = svc.getDoc(req.params.arc);
+  if (!d || (req.user.rol === ROLES.PUBLICISTA && (d.sede !== req.user.sede || d.seccion === 'terminado'))) return res.status(404).json({ error: 'No encontrado' });
+  for (const [k, v] of tickets) if (v.exp < Date.now()) tickets.delete(k);
+  const t = crypto.randomBytes(16).toString('hex');
+  tickets.set(t, { arc: d.arc, exp: Date.now() + 30 * 60 * 1000 });
+  res.json({ url: `/doc/${d.arc}?t=${t}`, tipo: d.tipo_archivo, mimetype: d.mimetype, nombre: d.nombre_final || d.archivo });
+});
+const conTicketOAuth = (req, res, next) => {
+  const t = tickets.get(String(req.query.t || ''));
+  if (t && t.exp > Date.now() && t.arc === req.params.arc) return next();
+  return auth()(req, res, next);
+};
+const MIME = { '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png' };
+app.get('/doc/:arc', conTicketOAuth, (req, res) => {
+  const f = svc.rutaFisica(req.params.arc);
+  if (!f || !fs.existsSync(f)) return res.status(404).json({ error: 'No encontrado' });
+  res.type(MIME[path.extname(f).toLowerCase()] || 'application/octet-stream');
+  res.sendFile(f); // soporta Range → el reproductor puede buscar dentro del video
+});
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const dist = path.join(here, '..', 'dist');
+if (fs.existsSync(dist)) {
+  app.use(express.static(dist));
+  app.get('*', (_q, res) => res.sendFile(path.join(dist, 'index.html')));
+}
+
+export { app, pins };
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const port = process.env.PORT || 3001;
+  app.listen(port, () => console.log(`ÉTER API (${process.env.MODE || 'mock'}) en :${port}`));
+}
+
+
