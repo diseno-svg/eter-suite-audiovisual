@@ -13,7 +13,7 @@ import { PUBLICISTA_SEDE } from '../shared/itinerario.js';
 import { db, save } from './store.js';
 import { planArchivo, normCurso, ErrorRepo } from './repositorio.js';
 import { analizarDoc, analizarVisualLive, destinoPara } from './analisis.js';
-import { prepararDescarga, formatoUniversalDe, esVideoDoc, extDe } from './media.js';
+import { prepararDescarga, formatoUniversalDe, esVideoDoc, extDe, retocarImagenIA } from './media.js';
 
 const app = express();
 app.use(cors());
@@ -168,20 +168,44 @@ app.post('/api/repositorio/upload', auth(), upload.array('files', 20), async (re
 });
 
 // ---- Studio: pieza terminada aprobada → 02_Material_Terminado_Studio/{destino} ----
-/** Registra la pieza en el Publicador (una sola vez por documento) y deja rastro en la bitácora. */
-function registrarPieza(doc, { usuario, titulo, copy, tags, sede, destino }) {
+const FORMATOS_PUBLICADOR = ['Historia', 'Feed', 'Carrusel', 'Reel'];
+const rt66Ok = (val) => val === true || val === 'true' || val === '1';
+
+/** Registra la pieza en el Publicador (una sola vez por documento), auto-genera caption/hook/hashtags y deja rastro en bitácora. */
+async function registrarPieza(doc, { usuario, titulo, copy, tags, sede, destino, formato, retocado = false }) {
   const existente = piezas.find((p) => p.arc === doc.arc);
   if (existente) return existente;
-  const p = { id: ++seq, arc: doc.arc, titulo: titulo || `${doc.curso} · ${sede}`, dia: 0, hora: '18:30', copy: copy || 'Copy pendiente.',
-    tags: tags || `#IDEA #Aviación #${doc.curso}`, destino, sede, publicado: null };
+  const fmtDefault = FORMATOS_PUBLICADOR.includes(formato) ? formato : (esVideoDoc(doc) ? 'Reel' : 'Feed');
+  let finalCopy = String(copy || '').trim();
+  let finalTags = String(tags || '').trim();
+  let hook = '';
+  if (!finalCopy || !finalTags) {
+    try {
+      const g = await svc.mentorGuion({ curso: doc.curso, sede, formato: fmtDefault });
+      hook = g.hook || '';
+      if (!finalCopy) finalCopy = g.caption || `${g.hook}\n\n${g.cuerpo}\n\n${g.cta}`;
+      if (!finalTags) finalTags = g.hashtags || `#IDEA #Aviación #${doc.curso}`;
+    } catch {
+      if (!finalCopy) finalCopy = 'Copy pendiente.';
+      if (!finalTags) finalTags = `#IDEA #Aviación #${doc.curso}`;
+    }
+  }
+  const p = {
+    id: ++seq, arc: doc.arc, titulo: titulo || `${doc.curso} · ${sede}`, dia: 0, hora: '18:30',
+    formato: fmtDefault, hook, copy: finalCopy, tags: finalTags,
+    curso: doc.curso, destino, sede, retocado: !!retocado, confirmado_rt66: true, publicado: null,
+  };
   piezas.push(p);
-  audit.push({ ts: new Date().toISOString(), user: usuario, pieza: doc.arc, accion: 'terminado_aprobado', destino });
+  audit.push({ ts: new Date().toISOString(), user: usuario, pieza: doc.arc, accion: 'terminado_aprobado_rt66', destino, formato: fmtDefault, retocado: !!retocado });
   persist();
   return p;
 }
 app.post('/api/studio/terminado', auth([ROLES.CCO]), upload.single('file'), async (req, res) => {
   try {
-    const { sede, curso, destino, titulo, copy, tags } = req.body;
+    if (!rt66Ok(req.body.confirmado_cco)) {
+      return res.status(400).json({ error: 'Confirmación humana obligatoria (RT-66): confirma explícitamente en Studio antes de enviar al Publicador.', norma: 'RT-66' });
+    }
+    const { sede, curso, destino, titulo, copy, tags, formato } = req.body;
     const estrellas = Number(req.body.estrellas);
     if (!req.file) return res.status(400).json({ error: 'Falta el archivo terminado' });
     if (!Number.isInteger(estrellas) || estrellas < 1 || estrellas > 5) return res.status(400).json({ error: 'Estrellas de calidad: 1 a 5' });
@@ -189,35 +213,90 @@ app.post('/api/studio/terminado', auth([ROLES.CCO]), upload.single('file'), asyn
       buffer: req.file.buffer, originalname: req.file.originalname, mimetype: req.file.mimetype, seccion: 'terminado',
       sede, curso, destino, estrellas, campos: { creador: req.user.nombre, aprobado_por: req.user.nombre },
     });
-    const r = registrarPieza(doc, { usuario: req.user.nombre, titulo, copy, tags, sede, destino });
+    const r = await registrarPieza(doc, { usuario: req.user.nombre, titulo, copy, tags, sede, destino, formato });
     res.status(201).json({ doc, pieza: r });
   } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
 });
 
-// Copia un documento del Repositorio a 02_Material_Terminado_Studio/{destino} y lo registra como pieza.
-async function aprobarDocumento(src, { destino, estrellas, usuario, titulo, copy, tags, dictamen = false }) {
-  const fisica = svc.rutaFisica(src.arc);
+// Retoque visual IA (Antes / Después) — NO envía al Publicador hasta confirmación humana RT-66.
+const retocados = new Map(); // id -> { id, origen_arc, ruta, mimetype, nombre, motor, instruccion, resumen, ticket, exp }
+app.post('/api/studio/retocar', auth([ROLES.CCO]), async (req, res) => {
+  try {
+    const src = svc.getDoc(req.body.arc);
+    if (!src || src.seccion === 'terminado') return res.status(404).json({ error: 'Documento no válido para retoque' });
+    const fisica = svc.rutaFisica(src.arc);
+    if (!fisica || !fs.existsSync(fisica)) return res.status(404).json({ error: 'Archivo origen no encontrado en disco' });
+    const ret = await retocarImagenIA(fisica, src, req.body.instruccion || '');
+    const tAntes = crypto.randomBytes(16).toString('hex');
+    tickets.set(tAntes, { arc: src.arc, exp: Date.now() + 30 * 60 * 1000 });
+    const tDesp = crypto.randomBytes(16).toString('hex');
+    const item = { ...ret, origen_arc: src.arc, ticket: tDesp, exp: Date.now() + 60 * 60 * 1000 };
+    retocados.set(ret.id, item);
+    audit.push({ ts: new Date().toISOString(), user: req.user.nombre, accion: 'studio_retoque_ia', arc: src.arc, retocado_id: ret.id, motor: ret.motor });
+    persist();
+    res.status(201).json({
+      id: ret.id,
+      origen_arc: src.arc,
+      motor: ret.motor,
+      instruccion: ret.instruccion,
+      resumen: ret.resumen,
+      tipo: esVideoDoc(src) ? 'Videos' : 'Fotos',
+      preview_antes_url: `/doc/${src.arc}?t=${tAntes}`,
+      preview_despues_url: `/api/studio/retocado/${encodeURIComponent(ret.id)}?t=${tDesp}`,
+    });
+  } catch (e) { res.status(500).json({ error: 'Error al retocar con IA: ' + e.message }); }
+});
+
+app.get('/api/studio/retocado/:id', (req, res, next) => {
+  const item = retocados.get(req.params.id);
+  if (item && item.exp > Date.now() && String(req.query.t || '') === item.ticket) return next();
+  return auth([ROLES.CCO])(req, res, next);
+}, (req, res) => {
+  const item = retocados.get(req.params.id);
+  if (!item || !item.ruta || !fs.existsSync(item.ruta)) return res.status(404).json({ error: 'Vista previa de retoque no disponible' });
+  res.type(item.mimetype || 'image/jpeg');
+  res.sendFile(item.ruta);
+});
+
+// Copia un documento del Repositorio (o su versión retocada IA) a 02_Material_Terminado_Studio/{destino} y lo registra como pieza.
+async function aprobarDocumento(src, { destino, estrellas, usuario, titulo, copy, tags, formato, dictamen = false, retocado_id = null }) {
+  const retItem = retocado_id ? retocados.get(retocado_id) : null;
+  const usarRet = Boolean(retItem && retItem.origen_arc === src.arc && retItem.ruta && fs.existsSync(retItem.ruta));
+  const fisica = usarRet ? retItem.ruta : svc.rutaFisica(src.arc);
   if (!fisica || !fs.existsSync(fisica)) throw new ErrorRepo('Archivo origen no encontrado en disco');
   const doc = await svc.repositorioUpload({
-    buffer: fs.readFileSync(fisica), originalname: src.nombre_original_origen || src.nombre_final, mimetype: src.mimetype,
+    buffer: fs.readFileSync(fisica),
+    originalname: usarRet ? retItem.nombre : (src.nombre_original_origen || src.nombre_final),
+    mimetype: usarRet ? retItem.mimetype : src.mimetype,
     seccion: 'terminado', sede: src.sede, curso: src.curso, destino, estrellas,
-    campos: { creador: src.creador, aprobado_por: usuario, origen_arc: src.arc, origen_seccion: src.seccion, etiquetas: src.etiquetas || [], dictamen_ia: dictamen },
+    campos: {
+      creador: src.creador, aprobado_por: usuario, origen_arc: src.arc, origen_seccion: src.seccion,
+      etiquetas: src.etiquetas || [], dictamen_ia: dictamen, retocado_ia: usarRet,
+      retoque_instruccion: usarRet ? retItem.instruccion : null,
+    },
   });
   if (src.estrellas_calidad == null) svc.setEstrellas(src.arc, estrellas, dictamen ? 'ia' : 'humano');
-  const pieza = registrarPieza(doc, { usuario, titulo, copy, tags: tags || (src.etiquetas?.length ? src.etiquetas.map((e) => `#${e}`).join(' ') : undefined), sede: src.sede, destino });
+  const pieza = await registrarPieza(doc, {
+    usuario, titulo, copy, formato, retocado: usarRet,
+    tags: tags || (src.etiquetas?.length ? src.etiquetas.map((e) => `#${e}`).join(' ') : undefined),
+    sede: src.sede, destino,
+  });
   return { doc, pieza };
 }
 const estrellasValidas = (n) => Number.isInteger(n) && n >= 1 && n <= 5;
 
-// Aprobar para Meta Ads u Orgánico una entrega de pauta o un crudo ya en El Repositorio.
+// Aprobar para Meta Ads u Orgánico una entrega de pauta o un crudo ya en El Repositorio (exige RT-66).
 app.post('/api/studio/aprobar', auth([ROLES.CCO]), async (req, res) => {
   try {
-    const { arc, destino, titulo, copy, tags } = req.body;
+    if (!rt66Ok(req.body.confirmado_cco)) {
+      return res.status(400).json({ error: 'Confirmación humana obligatoria (RT-66): confirma explícitamente en Studio antes de enviar al Publicador.', norma: 'RT-66' });
+    }
+    const { arc, destino, titulo, copy, tags, formato, retocado_id } = req.body;
     const src = svc.getDoc(arc);
     if (!src || src.seccion === 'terminado') return res.status(404).json({ error: 'Documento origen no válido' });
     const estrellas = Number(req.body.estrellas ?? src.estrellas_calidad);
     if (!estrellasValidas(estrellas)) return res.status(400).json({ error: 'Califica de 1 a 5 estrellas antes de aprobar' });
-    res.status(201).json(await aprobarDocumento(src, { destino, estrellas, usuario: req.user.nombre, titulo, copy, tags }));
+    res.status(201).json(await aprobarDocumento(src, { destino, estrellas, usuario: req.user.nombre, titulo, copy, tags, formato, retocado_id }));
   } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
 });
 
@@ -231,9 +310,12 @@ app.post('/api/studio/analizar', auth([ROLES.CCO]), async (req, res) => {
   res.json(a);
 });
 
-// Aprobar dictamen IA en un clic: calificación humana si existe (si no, la sugerida) → destino óptimo → aprobado.
+// Aprobar dictamen IA con confirmación humana explícita (RT-66): calificación humana si existe (si no, la sugerida) → destino óptimo → aprobado.
 app.post('/api/studio/aprobar-dictamen', auth([ROLES.CCO]), async (req, res) => {
   try {
+    if (!rt66Ok(req.body.confirmado_cco)) {
+      return res.status(400).json({ error: 'Confirmación humana obligatoria (RT-66): confirma explícitamente en Studio antes de enviar al Publicador.', norma: 'RT-66' });
+    }
     const src = svc.getDoc(req.body.arc);
     if (!src || src.seccion === 'terminado') return res.status(404).json({ error: 'Documento origen no válido' });
     const ruta = svc.rutaFisica(src.arc);
@@ -242,7 +324,11 @@ app.post('/api/studio/aprobar-dictamen', auth([ROLES.CCO]), async (req, res) => 
     const estrellas = src.estrellas_calidad ?? a.estrellas_sugeridas;
     if (!estrellasValidas(estrellas)) return res.status(400).json({ error: 'El dictamen no pudo sugerir calificación: califica manualmente.' });
     const destino = destinoPara(estrellas, a.formato.orientacion);
-    const r = await aprobarDocumento(svc.getDoc(src.arc), { destino, estrellas, usuario: req.user.nombre, titulo: req.body.titulo, copy: req.body.copy, dictamen: true });
+    const r = await aprobarDocumento(svc.getDoc(src.arc), {
+      destino, estrellas, usuario: req.user.nombre,
+      titulo: req.body.titulo, copy: req.body.copy, formato: req.body.formato,
+      dictamen: true, retocado_id: req.body.retocado_id || null,
+    });
     res.status(201).json({ ...r, dictamen: { estrellas, destino, razones: a.razones } });
   } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
 });
@@ -284,6 +370,35 @@ app.get('/api/piezas', auth([ROLES.CCO]), (_q, res) => res.json(piezas));
 app.post('/api/piezas', auth([ROLES.CCO]), (req, res) => {
   const p = { id: ++seq, arc: svc.newArc(), ...req.body, publicado: null };
   piezas.push(p); persist(); res.status(201).json(p);
+});
+app.patch('/api/piezas/:id', auth([ROLES.CCO]), (req, res) => {
+  const p = piezas.find((x) => x.id === Number(req.params.id));
+  if (!p) return res.status(404).json({ error: 'No existe' });
+  if (req.body.formato !== undefined) {
+    if (!FORMATOS_PUBLICADOR.includes(req.body.formato)) return res.status(400).json({ error: 'Formato inválido (Historia, Feed, Carrusel o Reel)' });
+    p.formato = req.body.formato;
+  }
+  if (req.body.copy !== undefined) p.copy = String(req.body.copy);
+  if (req.body.tags !== undefined) p.tags = String(req.body.tags);
+  if (req.body.hook !== undefined) p.hook = String(req.body.hook);
+  if (req.body.hora !== undefined) p.hora = String(req.body.hora);
+  if (req.body.dia !== undefined && Number.isInteger(Number(req.body.dia))) p.dia = Number(req.body.dia);
+  persist();
+  res.json(p);
+});
+app.post('/api/piezas/:id/regenerar-caption', auth([ROLES.CCO]), async (req, res) => {
+  const p = piezas.find((x) => x.id === Number(req.params.id));
+  if (!p) return res.status(404).json({ error: 'No existe' });
+  const fmt = FORMATOS_PUBLICADOR.includes(req.body?.formato) ? req.body.formato : (p.formato || 'Reel');
+  try {
+    const g = await svc.mentorGuion({ curso: p.curso || 'PPA', sede: p.sede || '', formato: fmt, tema: req.body?.tema || '' });
+    p.formato = fmt;
+    p.hook = g.hook || '';
+    p.copy = g.caption || `${g.hook}\n\n${g.cuerpo}\n\n${g.cta}`;
+    p.tags = g.hashtags || p.tags;
+    persist();
+    res.json({ pieza: p, guion: g });
+  } catch (e) { res.status(502).json({ error: e.message }); }
 });
 app.post('/api/piezas/:id/publicado', auth([ROLES.CCO]), (req, res) => {
   const p = piezas.find((x) => x.id === Number(req.params.id));

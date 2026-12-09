@@ -36,6 +36,7 @@ export const api = {
   editarTarea: (id, d) => req('PATCH', `/api/tareas/${id}`, d),
   eliminarTarea: (id) => req('DELETE', `/api/tareas/${id}`),
   analizar: (arc) => req('POST', '/api/studio/analizar', { arc }),
+  retocar: (arc, instruccion) => req('POST', '/api/studio/retocar', { arc, instruccion }),
   aprobarDictamen: (body) => req('POST', '/api/studio/aprobar-dictamen', body),
   referencias: () => req('GET', '/api/referencias'),
   // Subida con progreso real (XHR). extra: { tarea_id?, curso?, tipo?, nota? }
@@ -61,6 +62,8 @@ export const api = {
   higgsfield: (prompt, modelo) => req('POST', '/api/higgsfield/generate', { prompt, modelo }),
   piezas: () => req('GET', '/api/piezas'),
   crearPieza: (p) => req('POST', '/api/piezas', p),
+  editarPieza: (id, d) => req('PATCH', `/api/piezas/${id}`, d),
+  regenerarCaption: (id, body = {}) => req('POST', `/api/piezas/${id}/regenerar-caption`, body),
   marcarPublicado: (id) => req('POST', `/api/piezas/${id}/publicado`),
   albumes: () => req('GET', '/api/albumes'),
   crearAlbum: (body) => req('POST', '/api/albumes', body),

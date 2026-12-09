@@ -76,7 +76,8 @@ try {
 
   // ---- Terminados de Studio ----
   const term = (extra, tok, name = 'final.mp4', body = 'final-demo') => { const f = new FormData(); Object.entries(extra).forEach(([k, v]) => f.append(k, v)); f.append('file', new Blob([Buffer.from(body)]), name); return call('POST', '/api/studio/terminado', null, tok, f); };
-  const baseT = { sede: 'San Cristóbal', curso: 'ING', destino: 'Organico_Redes', estrellas: 4 };
+  const baseT = { sede: 'San Cristóbal', curso: 'ING', destino: 'Organico_Redes', estrellas: 4, confirmado_cco: 'true' };
+  assert.equal((await term({ sede: 'San Cristóbal', curso: 'ING', destino: 'Organico_Redes', estrellas: 4 }, cco.token)).s, 400, 'RT-66: bloqueado sin confirmado_cco');
   assert.equal((await term(baseT, pub.token)).s, 403, 'publicista no aprueba terminados');
   const ok = await term(baseT, cco.token);
   assert.equal(ok.s, 201);
@@ -92,21 +93,26 @@ try {
   assert.equal((await call('POST', `/api/repositorio/${d0.arc}/estrellas`, { estrellas: 5 }, pub.token)).s, 403, 'publicista no califica');
   assert.equal((await call('POST', `/api/repositorio/${d0.arc}/estrellas`, { estrellas: 0 }, cco.token)).s, 400);
 
-  // ---- Aprobar (entrega o crudo) para Meta Ads / Orgánico ----
-  assert.equal((await call('POST', '/api/studio/aprobar', { arc: d0.arc, destino: 'Pauta_Meta_Ads' }, pub.token)).s, 403);
-  const ap = await call('POST', '/api/studio/aprobar', { arc: d0.arc, destino: 'Pauta_Meta_Ads' }, cco.token);
+  // ---- Aprobar (entrega o crudo) para Meta Ads / Orgánico (con candado RT-66) ----
+  assert.equal((await call('POST', '/api/studio/aprobar', { arc: d0.arc, destino: 'Pauta_Meta_Ads', confirmado_cco: true }, pub.token)).s, 403);
+  const sinRT66 = await call('POST', '/api/studio/aprobar', { arc: d0.arc, destino: 'Pauta_Meta_Ads' }, cco.token);
+  assert.equal(sinRT66.s, 400, 'RT-66 exige confirmación humana explícita');
+  assert.equal(sinRT66.j.norma, 'RT-66');
+  const ap = await call('POST', '/api/studio/aprobar', { arc: d0.arc, destino: 'Pauta_Meta_Ads', confirmado_cco: true }, cco.token);
   assert.equal(ap.s, 201);
   assert.equal(ap.j.doc.ruta, `${RAIZ}/Valencia/02_Material_Terminado_Studio/Pauta_Meta_Ads`);
   assert.match(ap.j.doc.nombre_final, /^VLN_CIA_VIDEO-FINAL_\d{8}_[A-Z2-9]{5}\.mp4$/);
   assert.equal(ap.j.doc.estado_produccion, 'producido_limpio');
   assert.equal(ap.j.doc.origen_arc, d0.arc);
   assert.equal(ap.j.doc.estrellas_calidad, 5, 'hereda las estrellas del origen');
-  assert.equal((await call('POST', '/api/studio/aprobar', { arc: d0.arc, destino: 'Pauta_Meta_Ads' }, cco.token)).j.doc.duplicado, true, 'no se aprueba dos veces al mismo destino');
-  assert.equal((await call('POST', '/api/studio/aprobar', { arc: d0.arc, destino: 'Organico_Redes' }, cco.token)).s, 201, 'sí a otro destino');
-  assert.equal((await call('POST', '/api/studio/aprobar', { arc: d0.arc, destino: 'Otro' }, cco.token)).s, 400);
+  assert.ok(ap.j.pieza.copy && ap.j.pieza.copy !== 'Copy pendiente.', 'auto-genera caption al enviar al Publicador');
+  assert.ok(ap.j.pieza.hook && ap.j.pieza.formato === 'Reel', 'auto-genera hook y formato');
+  assert.equal((await call('POST', '/api/studio/aprobar', { arc: d0.arc, destino: 'Pauta_Meta_Ads', confirmado_cco: true }, cco.token)).j.doc.duplicado, true, 'no se aprueba dos veces al mismo destino');
+  assert.equal((await call('POST', '/api/studio/aprobar', { arc: d0.arc, destino: 'Organico_Redes', confirmado_cco: true }, cco.token)).s, 201, 'sí a otro destino');
+  assert.equal((await call('POST', '/api/studio/aprobar', { arc: d0.arc, destino: 'Otro', confirmado_cco: true }, cco.token)).s, 400);
   const crudoDoc = (await call('POST', '/api/repositorio/upload', null, pub.token, mk({ curso: 'PPA', tipo: 'Video' }, 'b.mp4', 'crudo-unico'))).j.docs[0];
-  assert.equal((await call('POST', '/api/studio/aprobar', { arc: crudoDoc.arc, destino: 'Organico_Redes' }, cco.token)).s, 400, 'sin estrellas no se aprueba');
-  const apc = await call('POST', '/api/studio/aprobar', { arc: crudoDoc.arc, destino: 'Organico_Redes', estrellas: 3 }, cco.token);
+  assert.equal((await call('POST', '/api/studio/aprobar', { arc: crudoDoc.arc, destino: 'Organico_Redes', confirmado_cco: true }, cco.token)).s, 400, 'sin estrellas no se aprueba');
+  const apc = await call('POST', '/api/studio/aprobar', { arc: crudoDoc.arc, destino: 'Organico_Redes', estrellas: 3, confirmado_cco: true }, cco.token);
   assert.equal(apc.s, 201);
   assert.equal(apc.j.doc.origen_seccion, 'crudo');
   const vis = (await call('GET', '/api/entregas', null, pub.token)).j;
@@ -206,10 +212,11 @@ try {
   assert.deepEqual([(await analiza(fotoV.arc)).j.estrellas_sugeridas, (await analiza(fotoV.arc)).j.destino_sugerido], [5, 'Pauta_Meta_Ads']);
   const sinDatos = (await analiza(libre.j.docs[0].arc)).j;
   assert.equal(sinDatos.estrellas_sugeridas, null);
-  assert.equal((await call('POST', '/api/studio/aprobar-dictamen', { arc: libre.j.docs[0].arc }, cco.token)).s, 400, 'sin datos ni calificación no se aprueba solo');
+  assert.equal((await call('POST', '/api/studio/aprobar-dictamen', { arc: libre.j.docs[0].arc, confirmado_cco: true }, cco.token)).s, 400, 'sin datos ni calificación no se aprueba solo');
 
-  assert.equal((await call('POST', '/api/studio/aprobar-dictamen', { arc: vertical.arc }, pub.token)).s, 403);
-  const dict = await call('POST', '/api/studio/aprobar-dictamen', { arc: vertical.arc }, cco.token);
+  assert.equal((await call('POST', '/api/studio/aprobar-dictamen', { arc: vertical.arc, confirmado_cco: true }, pub.token)).s, 403);
+  assert.equal((await call('POST', '/api/studio/aprobar-dictamen', { arc: vertical.arc }, cco.token)).s, 400, 'RT-66 bloquea aprobar-dictamen sin confirmación');
+  const dict = await call('POST', '/api/studio/aprobar-dictamen', { arc: vertical.arc, confirmado_cco: true }, cco.token);
   assert.equal(dict.s, 201);
   assert.equal(dict.j.dictamen.destino, 'Pauta_Meta_Ads');
   assert.equal(dict.j.doc.ruta, `${RAIZ}/Valencia/02_Material_Terminado_Studio/Pauta_Meta_Ads`);
@@ -219,9 +226,9 @@ try {
   assert.deepEqual([srcV.estrellas_calidad, srcV.estrellas_origen], [4, 'ia']);
   // La calificación humana manda sobre la sugerida, y el destino se recalcula con ella.
   await call('POST', `/api/repositorio/${flojo.arc}/estrellas`, { estrellas: 5 }, cco.token);
-  const dict2 = await call('POST', '/api/studio/aprobar-dictamen', { arc: flojo.arc }, cco.token);
+  const dict2 = await call('POST', '/api/studio/aprobar-dictamen', { arc: flojo.arc, confirmado_cco: true }, cco.token);
   assert.deepEqual([dict2.j.dictamen.estrellas, dict2.j.dictamen.destino], [5, 'Pauta_Meta_Ads']);
-  const dict3 = await call('POST', '/api/studio/aprobar-dictamen', { arc: horiz.arc }, cco.token);
+  const dict3 = await call('POST', '/api/studio/aprobar-dictamen', { arc: horiz.arc, confirmado_cco: true }, cco.token);
   assert.equal(dict3.j.doc.ruta, `${RAIZ}/Valencia/02_Material_Terminado_Studio/Organico_Redes`, 'B-roll horizontal → orgánico');
 
   // Álbum público para alumnos: formatos (JPG/PNG/MP4/Original), ZIP masivo, aislamiento y revocación.
@@ -270,6 +277,30 @@ try {
   assert.equal((await fetch(base + `/api/public/album/${alb.j.codigo}/archivo/${horiz.arc}`)).status, 404, 'no expone archivos fuera del álbum');
   assert.equal((await call('DELETE', `/api/albumes/${alb.j.codigo}`, null, pub.token)).s, 200);
   assert.equal((await call('GET', `/api/public/album/${alb.j.codigo}`)).s, 404);
+
+  // ---- Retoque IA Antes/Después + Candado RT-66 + Selector de Formato y Caption IA en Publicador ----
+  const piezasAntes = (await call('GET', '/api/piezas', null, cco.token)).j.length;
+  const ret = await call('POST', '/api/studio/retocar', { arc: pngArc, instruccion: 'mejorar iluminación y limpiar fondo' }, cco.token);
+  assert.equal(ret.s, 201);
+  assert.ok(ret.j.preview_antes_url && ret.j.preview_despues_url);
+  const imgDesp = await fetch(base + ret.j.preview_despues_url);
+  assert.equal(imgDesp.status, 200);
+  const despBuf = Buffer.from(await imgDesp.arrayBuffer());
+  assert.deepEqual([despBuf[0], despBuf[1]], [0xff, 0xd8], 'imagen retocada JPEG válida');
+  assert.equal((await call('GET', '/api/piezas', null, cco.token)).j.length, piezasAntes, 'RT-66: retocar NO envía al Publicador automáticamente');
+  const apRet = await call('POST', '/api/studio/aprobar', { arc: pngArc, destino: 'Organico_Redes', estrellas: 5, formato: 'Carrusel', retocado_id: ret.j.id, confirmado_cco: true }, cco.token);
+  assert.equal(apRet.s, 201);
+  assert.equal(apRet.j.doc.retocado_ia, true);
+  assert.equal(apRet.j.pieza.formato, 'Carrusel');
+  assert.equal(apRet.j.pieza.confirmado_rt66, true);
+  assert.ok(apRet.j.pieza.copy.includes('TDC'));
+  const patchFmt = await call('PATCH', `/api/piezas/${apRet.j.pieza.id}`, { formato: 'Historia' }, cco.token);
+  assert.equal(patchFmt.s, 200);
+  assert.equal(patchFmt.j.formato, 'Historia');
+  const regen = await call('POST', `/api/piezas/${apRet.j.pieza.id}/regenerar-caption`, { formato: 'Feed' }, cco.token);
+  assert.equal(regen.s, 200);
+  assert.equal(regen.j.pieza.formato, 'Feed');
+  assert.ok(regen.j.pieza.copy.length > 20);
 
   const saved = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'db.json'), 'utf8'));
   assert.equal(saved.tareas.find((x) => x.id === t.id).estado, ESTADOS.APROBADO, 'persistido en db.json');

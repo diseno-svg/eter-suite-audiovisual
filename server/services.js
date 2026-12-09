@@ -73,13 +73,56 @@ export async function airtableTareaStatus(payload) {
   return { ok: true, airtable: 'mock', ...payload };
 }
 
-export async function mentorGuion({ curso, tema }) {
-  if (LIVE) throw new Error('live: Gemini via MENTOR IA');
-  return {
-    hook: `¿Y si tu oficina fuera a 10.000 pies? (${curso})`,
-    cuerpo: `Así se vive ${curso} en IDEA: práctica real desde el día uno${tema ? ' — ' + tema : ''}.`,
-    cta: `Escríbenos por WhatsApp y reserva tu cupo de ${curso} hoy.`,
+const HASHTAGS_CURSO = {
+  PPA: '#PilotoPrivado #VuelaConIDEA #AviaciónVenezuela',
+  PCA: '#PilotoComercial #CarreraAeronáutica #IDEA',
+  TMA: '#MantenimientoAeronáutico #OMA656 #HangarIDEA',
+  TDC: '#TripulanteDeCabina #Sobrecargo #AviaciónComercial',
+  DDV: '#DespachadorDeVuelo #OperacionesAéreas #IDEA',
+  RPA: '#PilotoDeDrones #RPA #TecnologíaAérea',
+  ING: '#InglésAeronáutico #OACI #Aviación',
+  CIA: '#CentroDeInstrucción #Aeronáutica #IDEA',
+};
+
+export async function mentorGuion({ curso = 'PPA', sede = '', tema = '', formato = 'Reel' } = {}) {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const sedeTxt = sede ? ` en sede ${sede}` : '';
+  const fmt = ['Historia', 'Feed', 'Carrusel', 'Reel'].includes(formato) ? formato : 'Reel';
+
+  if (apiKey) {
+    try {
+      const model = (process.env.GEMINI_VISION_MODEL || 'gemini-2.5-flash').trim();
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const prompt = `Eres copywriter senior de IDEA (Instituto de Especialidades Aeronáuticas, Venezuela).
+Genera un JSON estricto (sin markdown) para una pieza formato "${fmt}" del curso "${curso}"${sedeTxt}${tema ? ` (tema: ${tema})` : ''}:
+{"hook":"gancho 0-3s persuasivo","cuerpo":"cuerpo breve adaptado a ${fmt}","cta":"llamado a la acción a WhatsApp","hashtags":"#IDEA #Aviación ... (5 hashtags)"}`;
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.6, responseMimeType: 'application/json' } }),
+      });
+      if (r.ok) {
+        const d = await r.json();
+        const raw = d?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        const g = JSON.parse(raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim());
+        const caption = `${g.hook}\n\n${g.cuerpo}\n\n${g.cta}`;
+        return { hook: g.hook, cuerpo: g.cuerpo, cta: g.cta, caption, hashtags: g.hashtags || `#IDEA #Aviación #${curso}`, formato: fmt, motor: `gemini (${model})` };
+      }
+    } catch { /* fallback determinista abajo */ }
+  }
+
+  const hookPorFmt = {
+    Historia: `✈️ ¿Listo para despegar en ${curso}${sedeTxt}? Desliza y aparta tu cupo hoy.`,
+    Feed: `Tu futuro en la aviación comienza hoy con ${curso}${sedeTxt}.`,
+    Carrusel: `Desliza 👉 3 razones para formarte en ${curso}${sedeTxt} con IDEA.`,
+    Reel: `¿Y si tu oficina fuera a 10.000 pies? Descubre ${curso}${sedeTxt}.`,
   };
+  const hook = hookPorFmt[fmt] || hookPorFmt.Reel;
+  const cuerpo = `Así se vive la formación práctica de ${curso}${sedeTxt} en IDEA: instructores activos, flota real y disciplina aeronáutica desde el día uno${tema ? ' — ' + tema : ''}.`;
+  const cta = `Escríbenos por WhatsApp y solicita información de inscripciones para ${curso}${sedeTxt} hoy mismo.`;
+  const sedeTag = sede ? ` #IDEA${String(sede).replace(/[^A-Za-z0-9]/g, '')}` : '';
+  const hashtags = `#IDEA #Aviación ${HASHTAGS_CURSO[curso] || `#${curso}`}${sedeTag}`.trim();
+  return { hook, cuerpo, cta, caption: `${hook}\n\n${cuerpo}\n\n${cta}`, hashtags, formato: fmt, motor: 'plantilla-mentor' };
 }
 
 export async function higgsfieldGenerate({ prompt, modelo }) {
