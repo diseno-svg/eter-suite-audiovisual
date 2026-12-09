@@ -224,19 +224,52 @@ try {
   const dict3 = await call('POST', '/api/studio/aprobar-dictamen', { arc: horiz.arc }, cco.token);
   assert.equal(dict3.j.doc.ruta, `${RAIZ}/Valencia/02_Material_Terminado_Studio/Organico_Redes`, 'B-roll horizontal → orgánico');
 
-  // Álbum público para alumnos: sin login, solo descarga archivos incluidos y se puede revocar.
-  const alb = await call('POST', '/api/albumes', { titulo: 'Grado Valencia TDC', arcs: [arc] }, pub.token);
+  // Álbum público para alumnos: formatos (JPG/PNG/MP4/Original), ZIP masivo, aislamiento y revocación.
+  const sharp = (await import('sharp')).default;
+  const realPng = await sharp({ create: { width: 16, height: 16, channels: 3, background: { r: 11, g: 25, b: 44 } } }).png().toBuffer();
+  const upPng = await call('POST', '/api/repositorio/upload', null, pub.token, mk({ curso: 'TDC' }, 'grado.png', realPng));
+  assert.equal(upPng.s, 201);
+  const pngArc = upPng.j.docs[0].arc;
+
+  const alb = await call('POST', '/api/albumes', { titulo: 'Grado Valencia TDC', arcs: [arc, pngArc] }, pub.token);
   assert.equal(alb.s, 201);
   assert.ok(alb.j.url.startsWith('/album/'));
   const pubAlb = await call('GET', `/api/public/album/${alb.j.codigo}`);
   assert.equal(pubAlb.s, 200);
-  assert.equal(pubAlb.j.archivos.length, 1);
-  const dlAlb = await fetch(base + pubAlb.j.archivos[0].download_url);
-  assert.equal(dlAlb.status, 200);
-  assert.ok((dlAlb.headers.get('content-disposition') || '').includes('attachment'));
+  assert.equal(pubAlb.j.archivos.length, 2);
+  assert.ok(pubAlb.j.zip_universal_url.includes('modo=universal'));
+  assert.ok(pubAlb.j.zip_original_url.includes('modo=original'));
+  const vidItem = pubAlb.j.archivos.find((x) => x.arc === arc);
+  const imgItem = pubAlb.j.archivos.find((x) => x.arc === pngArc);
+  assert.deepEqual(vidItem.formatos.map((f) => f.id), ['mp4', 'original']);
+  assert.deepEqual(imgItem.formatos.map((f) => f.id), ['jpg', 'png', 'original']);
+
+  // Transcodificación real PNG -> JPG
+  const dlJpg = await fetch(base + imgItem.formatos.find((f) => f.id === 'jpg').url);
+  assert.equal(dlJpg.status, 200);
+  assert.ok((dlJpg.headers.get('content-type') || '').includes('image/jpeg'));
+  assert.ok((dlJpg.headers.get('content-disposition') || '').includes('.jpg'));
+  const jpgBuf = Buffer.from(await dlJpg.arrayBuffer());
+  assert.deepEqual([jpgBuf[0], jpgBuf[1]], [0xff, 0xd8], 'PNG transcodificado a JPEG válido');
+
+  // Descarga original PNG
+  const dlOrig = await fetch(base + imgItem.formatos.find((f) => f.id === 'original').url);
+  assert.equal(dlOrig.status, 200);
+  assert.ok((dlOrig.headers.get('content-type') || '').includes('image/png'));
+
+  // Descarga masiva ZIP (universal y originales)
+  for (const zUrl of [pubAlb.j.zip_universal_url, pubAlb.j.zip_original_url]) {
+    const zRes = await fetch(base + zUrl);
+    assert.equal(zRes.status, 200);
+    assert.ok((zRes.headers.get('content-type') || '').includes('application/zip'));
+    assert.ok((zRes.headers.get('content-disposition') || '').includes('.zip'));
+    const zBuf = Buffer.from(await zRes.arrayBuffer());
+    assert.deepEqual([zBuf[0], zBuf[1]], [0x50, 0x4b], 'ZIP válido (PK)');
+  }
+
   assert.equal((await fetch(base + `/api/public/album/${alb.j.codigo}/archivo/${horiz.arc}`)).status, 404, 'no expone archivos fuera del álbum');
   assert.equal((await call('DELETE', `/api/albumes/${alb.j.codigo}`, null, pub.token)).s, 200);
-  assert.equal((await call('GET', `/api/public/album/${alb.j.codigo}`)).status ?? (await call('GET', `/api/public/album/${alb.j.codigo}`)).s, 404);
+  assert.equal((await call('GET', `/api/public/album/${alb.j.codigo}`)).s, 404);
 
   const saved = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'db.json'), 'utf8'));
   assert.equal(saved.tareas.find((x) => x.id === t.id).estado, ESTADOS.APROBADO, 'persistido en db.json');

@@ -37,6 +37,7 @@ export function infoArchivo(nombre) {
   const e = (m ? m[1] : '').toLowerCase();
   if (e === 'mp4' || e === 'mov') return { ext: e, tipo: 'Videos', token: 'VIDEO' };
   if (e === 'jpg' || e === 'jpeg') return { ext: 'jpg', tipo: 'Fotos', token: 'FOTO' };
+  if (e === 'png' || e === 'heic' || e === 'heif') return { ext: e, tipo: 'Fotos', token: 'FOTO' };
   return null;
 }
 

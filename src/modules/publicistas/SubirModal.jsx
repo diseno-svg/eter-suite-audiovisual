@@ -19,7 +19,7 @@ export default function SubirModal({ evento, onClose, onDone }) {
   const [err, setErr] = useState('');
   const [docs, setDocs] = useState(null);
   const input = useRef();
-  const accept = tipo === 'Foto' ? '.jpg,.jpeg' : '.mp4,.mov';
+  const accept = tipo === 'Foto' ? '.jpg,.jpeg,.png,.heic,.heif' : '.mp4,.mov';
   const rx = tipo === 'Foto' ? /\.jpe?g$/i : /\.(mp4|mov)$/i;
 
   const add = (list) => {

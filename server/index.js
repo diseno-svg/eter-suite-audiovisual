@@ -1,6 +1,7 @@
 ﻿import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
+import { ZipArchive } from 'archiver';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,7 @@ import { PUBLICISTA_SEDE } from '../shared/itinerario.js';
 import { db, save } from './store.js';
 import { planArchivo, normCurso, ErrorRepo } from './repositorio.js';
 import { analizarDoc, analizarVisualLive, destinoPara } from './analisis.js';
+import { prepararDescarga, formatoUniversalDe, esVideoDoc, extDe } from './media.js';
 
 const app = express();
 app.use(cors());
@@ -314,7 +316,7 @@ const conTicketOAuth = (req, res, next) => {
   if (t && t.exp > Date.now() && t.arc === req.params.arc) return next();
   return auth()(req, res, next);
 };
-const MIME = { '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png' };
+const MIME = { '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.heic': 'image/heic', '.heif': 'image/heif' };
 app.get('/doc/:arc', conTicketOAuth, (req, res) => {
   const f = svc.rutaFisica(req.params.arc);
   if (!f || !fs.existsSync(f)) return res.status(404).json({ error: 'No encontrado' });
@@ -379,30 +381,102 @@ app.delete('/api/albumes/:codigo', auth(), (req, res) => {
 app.get('/api/public/album/:codigo', (req, res) => {
   const a = albumes.find((x) => x.codigo === req.params.codigo);
   if (!albumVigente(a)) return res.status(404).json({ error: 'Este enlace de álbum no existe o ha expirado.' });
-  const archivos = a.arcs.map((arc) => svc.getDoc(arc)).filter(Boolean).map((d) => ({
-    arc: d.arc,
-    nombre: d.nombre_final || d.archivo,
-    tipo: d.tipo_archivo || (/^video\//.test(d.mimetype || '') ? 'Videos' : 'Fotos'),
-    mimetype: d.mimetype || 'application/octet-stream',
-    bytes: d.bytes || 0,
-    url: `/api/public/album/${encodeURIComponent(a.codigo)}/archivo/${encodeURIComponent(d.arc)}`,
-    download_url: `/api/public/album/${encodeURIComponent(a.codigo)}/archivo/${encodeURIComponent(d.arc)}?dl=1`,
-  }));
-  res.json({ codigo: a.codigo, titulo: a.titulo, sede: a.sede, curso: a.curso, fecha: a.fecha, expira_en: a.expira_en, archivos });
+  const encCod = encodeURIComponent(a.codigo);
+  const archivos = a.arcs.map((arc) => svc.getDoc(arc)).filter(Boolean).map((d) => {
+    const video = esVideoDoc(d);
+    const ext = extDe(d.nombre_final || d.archivo) || (video ? 'mp4' : 'jpg');
+    const encArc = encodeURIComponent(d.arc);
+    const baseArc = `/api/public/album/${encCod}/archivo/${encArc}`;
+    const previewFmt = !video && (ext === 'heic' || ext === 'heif') ? '?formato=jpg' : '';
+    const formatos = video
+      ? [
+          { id: 'mp4', label: 'Descargar en MP4 (.mp4 - H.264)', url: `${baseArc}?dl=1&formato=mp4` },
+          { id: 'original', label: `Descargar original (.${ext} / alta fidelidad)`, url: `${baseArc}?dl=1&formato=original` },
+        ]
+      : [
+          { id: 'jpg', label: 'Descargar en JPG (.jpg)', url: `${baseArc}?dl=1&formato=jpg` },
+          { id: 'png', label: 'Descargar en PNG (.png)', url: `${baseArc}?dl=1&formato=png` },
+          { id: 'original', label: `Descargar archivo original (.${ext})`, url: `${baseArc}?dl=1&formato=original` },
+        ];
+    return {
+      arc: d.arc,
+      nombre: d.nombre_final || d.archivo,
+      ext_original: ext,
+      tipo: video ? 'Videos' : 'Fotos',
+      mimetype: d.mimetype || 'application/octet-stream',
+      bytes: d.bytes || 0,
+      url: `${baseArc}${previewFmt}`,
+      download_url: formatos[0].url,
+      formatos,
+    };
+  });
+  res.json({
+    codigo: a.codigo,
+    titulo: a.titulo,
+    sede: a.sede,
+    curso: a.curso,
+    fecha: a.fecha,
+    expira_en: a.expira_en,
+    zip_universal_url: `/api/public/album/${encCod}/zip?modo=universal`,
+    zip_original_url: `/api/public/album/${encCod}/zip?modo=original`,
+    archivos,
+  });
 });
 
-app.get('/api/public/album/:codigo/archivo/:arc', (req, res) => {
+app.get('/api/public/album/:codigo/archivo/:arc', async (req, res) => {
   const a = albumes.find((x) => x.codigo === req.params.codigo);
   if (!albumVigente(a) || !a.arcs.includes(req.params.arc)) return res.status(404).json({ error: 'Archivo no disponible en este álbum.' });
   const d = svc.getDoc(req.params.arc);
   const f = svc.rutaFisica(req.params.arc);
   if (!d || !f || !fs.existsSync(f)) return res.status(404).json({ error: 'Archivo no encontrado' });
-  res.type(MIME[path.extname(f).toLowerCase()] || d.mimetype || 'application/octet-stream');
-  if (req.query.dl === '1') {
-    const safeName = String(d.nombre_final || d.archivo || d.arc).replace(/["\r\n]/g, '_');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+  try {
+    const formato = String(req.query.formato || (req.query.dl === '1' ? formatoUniversalDe(d) : 'original')).toLowerCase();
+    const out = await prepararDescarga(f, d, formato);
+    res.type(out.mimetype);
+    if (req.query.dl === '1') {
+      const safeName = String(out.nombre || d.arc).replace(/["\r\n]/g, '_');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    }
+    res.sendFile(out.ruta);
+  } catch (e) {
+    res.status(500).json({ error: 'No se pudo preparar la descarga: ' + e.message });
   }
-  res.sendFile(f);
+});
+
+app.get('/api/public/album/:codigo/zip', async (req, res) => {
+  const a = albumes.find((x) => x.codigo === req.params.codigo);
+  if (!albumVigente(a)) return res.status(404).json({ error: 'Este enlace de álbum no existe o ha expirado.' });
+  const modo = String(req.query.modo || 'universal').toLowerCase() === 'original' ? 'original' : 'universal';
+  const items = [];
+  for (const arc of a.arcs) {
+    const d = svc.getDoc(arc);
+    const f = svc.rutaFisica(arc);
+    if (!d || !f || !fs.existsSync(f)) continue;
+    const fmt = modo === 'universal' ? formatoUniversalDe(d) : 'original';
+    items.push(await prepararDescarga(f, d, fmt));
+  }
+  if (!items.length) return res.status(404).json({ error: 'El álbum no tiene archivos descargables.' });
+
+  const zipName = `${a.codigo}_${modo === 'universal' ? 'JPG_MP4' : 'ORIGINALES'}.zip`.replace(/["\r\n]/g, '_');
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', `attachment; filename="${zipName}"`);
+  const archive = new ZipArchive({ zlib: { level: 5 } });
+  archive.on('error', (err) => { if (!res.headersSent) res.status(500).json({ error: err.message }); else res.end(); });
+  archive.pipe(res);
+  const usados = new Set();
+  for (const it of items) {
+    let nombre = it.nombre;
+    let k = 2;
+    while (usados.has(nombre)) {
+      const ext = extDe(it.nombre);
+      const base = it.nombre.replace(/\.[^.]+$/, '');
+      nombre = ext ? `${base}_${k}.${ext}` : `${base}_${k}`;
+      k++;
+    }
+    usados.add(nombre);
+    archive.file(it.ruta, { name: nombre });
+  }
+  await archive.finalize();
 });
 
 const here = path.dirname(fileURLToPath(import.meta.url));
