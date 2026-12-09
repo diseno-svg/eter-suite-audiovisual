@@ -14,7 +14,7 @@ export const COD_SEDE = {
   Caracas: 'CCS', 'San Cristóbal': 'SCI', Margarita: 'PMV', CCO: 'CCO',
 };
 export const CURSOS_REPO = ['TMA', 'PPA', 'PCA', 'TDC', 'DDV', 'RPA', 'ING', 'CIA', 'Institucional'];
-export const DESTINOS = ['Pauta_Meta_Ads', 'Organico_Redes'];
+export const DESTINOS = ['Pauta_Meta_Ads', 'Organico_Redes', 'Studio_PRO_Higgsfield'];
 const ALIAS = { GENERAL: 'Institucional', ESPECIAL: 'Institucional', INSTITUCIONAL: 'Institucional' };
 
 /** Devuelve el curso canónico del catálogo del Repositorio, o null si no existe. */

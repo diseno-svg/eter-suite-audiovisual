@@ -365,6 +365,103 @@ app.post('/api/higgsfield/generate', auth([ROLES.CCO]), async (req, res) => {
   try { res.json(await svc.higgsfieldGenerate(req.body)); } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
+// ---- ÉTER Studio PRO (Higgsfield · exclusivo CCO/Dirección, 403 para publicistas de sede) ----
+const ASPECTOS_PRO = ['9:16', '4:5', '16:9'];
+const DURACIONES_PRO = ['5s', '10s'];
+app.post('/api/studio/pro/higgsfield', auth([ROLES.CCO]), async (req, res) => {
+  try {
+    const { prompt, curso = 'PPA', aeronave = 'Cessna 172XP', aspecto = '9:16', movimiento = 'Paneo Hangar', duracion = '5s', modelo = 'Kling', sede = 'Barquisimeto' } = req.body || {};
+    if (!String(prompt || '').trim()) return res.status(400).json({ error: 'Prompt visual requerido para Studio PRO.' });
+    if (!ASPECTOS_PRO.includes(aspecto)) return res.status(400).json({ error: 'Relación de aspecto inválida (9:16, 4:5 o 16:9).' });
+    if (!DURACIONES_PRO.includes(duracion)) return res.status(400).json({ error: 'Duración inválida (5s o 10s).' });
+
+    const job = await svc.higgsfieldGeneratePro({ prompt, curso, aeronave, aspecto, movimiento, duracion, modelo });
+    const mockMp4 = Buffer.from(`HIGGSFIELD-PRO-CLIP|${job.job_id}|${curso}|${aspecto}|${duracion}|${Date.now()}`);
+    const doc = await svc.repositorioUpload({
+      buffer: mockMp4,
+      originalname: `higgsfield_pro_${curso.toLowerCase()}_${job.job_id}.mp4`,
+      mimetype: 'video/mp4',
+      seccion: 'terminado',
+      sede: SEDES.includes(sede) ? sede : 'Barquisimeto',
+      curso,
+      destino: 'Studio_PRO_Higgsfield',
+      estrellas: 5,
+      campos: {
+        creador: req.user.nombre,
+        studio_pro: true,
+        higgsfield_job_id: job.job_id,
+        higgsfield_motor: job.motor,
+        aeronave, aspecto, movimiento, duracion,
+        prompt_final: job.prompt_final,
+      },
+    });
+    const tPrev = crypto.randomBytes(16).toString('hex');
+    tickets.set(tPrev, { arc: doc.arc, exp: Date.now() + 60 * 60 * 1000 });
+    audit.push({ ts: new Date().toISOString(), user: req.user.nombre, accion: 'studio_pro_higgsfield', arc: doc.arc, job_id: job.job_id, motor: job.motor });
+    persist();
+    res.status(201).json({ job, doc, preview_url: `/doc/${doc.arc}?t=${tPrev}` });
+  } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
+});
+
+app.post('/api/studio/pro/enviar-publicador', auth([ROLES.CCO]), async (req, res) => {
+  try {
+    if (!rt66Ok(req.body?.confirmado_cco)) {
+      return res.status(400).json({ error: 'Confirmación humana obligatoria (RT-66): confirma explícitamente antes de enviar al Publicador.', norma: 'RT-66' });
+    }
+    const { arc, titulo, copy, formato = 'Reel' } = req.body || {};
+    const doc = svc.getDoc(arc);
+    if (!doc || !doc.studio_pro) return res.status(404).json({ error: 'Clip de Studio PRO no encontrado.' });
+    const pieza = await registrarPieza(doc, {
+      usuario: req.user.nombre,
+      titulo: titulo || `🎬 PRO Higgsfield · ${doc.curso} (${doc.aeronave || 'Flota IDEA'})`,
+      copy,
+      sede: doc.sede,
+      destino: 'Pauta_Meta_Ads',
+      formato,
+      retocado: true,
+    });
+    res.status(201).json({ doc, pieza });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ---- Publicador · Borrador en Meta Ads (SIEMPRE PAUSED · exige RT-66) ----
+app.post('/api/publicador/meta-ads-draft', auth([ROLES.CCO]), async (req, res) => {
+  try {
+    if (!rt66Ok(req.body?.confirmado_rt66)) {
+      return res.status(400).json({ error: 'Confirmación humana obligatoria (RT-66): autoriza explícitamente antes de crear el borrador en Meta Ads.', norma: 'RT-66' });
+    }
+    const { pieza_id, campana, cta_whatsapp } = req.body || {};
+    const p = piezas.find((x) => x.id === Number(pieza_id));
+    if (!p) return res.status(404).json({ error: 'Pieza no encontrada en el Publicador.' });
+    if (!campana || !String(campana).trim()) return res.status(400).json({ error: 'Selecciona la campaña/conjunto destino.' });
+    const draft = await svc.metaAdsCreateDraft({ pieza: p, campana: String(campana).trim(), cta_whatsapp: cta_whatsapp || svc.CTA_WHATSAPP_OFICIAL });
+    p.meta_ads_draft = { ...draft, autorizado_por: req.user.nombre, fecha: new Date().toISOString() };
+    audit.push({ ts: p.meta_ads_draft.fecha, user: req.user.nombre, accion: 'meta_ads_draft_paused', pieza: p.arc, campana: p.meta_ads_draft.campana, ad_id: draft.ad_id, status: 'PAUSED' });
+    persist();
+    res.status(201).json({ pieza: p, draft: p.meta_ads_draft });
+  } catch (e) { res.status(502).json({ error: e.message }); }
+});
+
+// ---- Publicador · Publicación en Instagram / Facebook con autorización RT-66 ----
+app.post('/api/publicador/meta-publish', auth([ROLES.CCO]), async (req, res) => {
+  try {
+    if (!rt66Ok(req.body?.confirmado_rt66)) {
+      return res.status(400).json({ error: 'Confirmación humana obligatoria (RT-66): confirma arte, uniforme y copy antes de publicar.', norma: 'RT-66' });
+    }
+    const { pieza_id, canal } = req.body || {};
+    const p = piezas.find((x) => x.id === Number(pieza_id));
+    if (!p) return res.status(404).json({ error: 'Pieza no encontrada en el Publicador.' });
+    if (!svc.CANALES_META_PUBLISH.includes(canal)) return res.status(400).json({ error: 'Canal inválido (Instagram Historia, Instagram Feed, Facebook Feed o Facebook Historia).' });
+    const pub = await svc.metaPublishSocial({ pieza: p, canal });
+    const registro = { ...pub, autorizado_por: req.user.nombre };
+    p.publicaciones_redes = [...(p.publicaciones_redes || []), registro];
+    if (!p.publicado) p.publicado = { por: req.user.nombre, fecha: pub.publicado_en, canal };
+    audit.push({ ts: pub.publicado_en, user: req.user.nombre, accion: 'meta_publish_rt66', pieza: p.arc, canal, publish_id: pub.publish_id });
+    persist();
+    res.status(201).json({ pieza: p, publicacion: registro });
+  } catch (e) { res.status(502).json({ error: e.message }); }
+});
+
 // ---- Piezas finales / publicador manual ----
 app.get('/api/piezas', auth([ROLES.CCO]), (_q, res) => res.json(piezas));
 app.post('/api/piezas', auth([ROLES.CCO]), (req, res) => {

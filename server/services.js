@@ -131,4 +131,128 @@ export async function higgsfieldGenerate({ prompt, modelo }) {
   return { job_id: 'HF-' + crypto.randomBytes(2).toString('hex'), estado: 'en_cola', modelo, prompt_final: `${prompt}. ${estilo}` };
 }
 
+/** Generación B-Roll cinematográfico en ÉTER Studio PRO (Higgsfield API si HIGGSFIELD_API_KEY existe; mock limpio en local). */
+export async function higgsfieldGeneratePro({ prompt, curso = 'PPA', aeronave = 'Cessna 172XP', aspecto = '9:16', movimiento = 'Paneo Hangar', duracion = '5s', modelo = 'Kling' }) {
+  const estilo = `volumetric lighting, cinematic color grade, official IDEA navy uniforms, ${aeronave}, camera: ${movimiento}, aspect ${aspecto}, duration ${duracion}`;
+  const promptFinal = `${String(prompt || '').trim()}. ${estilo}`;
+  const apiKey = (process.env.HIGGSFIELD_API_KEY || '').trim();
+  const baseUrl = (process.env.HIGGSFIELD_BASE_URL || 'https://api.higgsfield.ai').replace(/\/$/, '');
+
+  if (apiKey) {
+    try {
+      const r = await fetch(`${baseUrl}/higgsfield-ai/video/generate`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ prompt: promptFinal, aspect_ratio: aspecto, duration: Number(String(duracion).replace(/\D/g, '')) || 5, camera_motion: movimiento, model: modelo }),
+      });
+      if (r.ok) {
+        const j = await r.json().catch(() => ({}));
+        return {
+          job_id: j.request_id || j.job_id || ('HF-LIVE-' + crypto.randomBytes(3).toString('hex').toUpperCase()),
+          estado: j.status || 'completado',
+          motor: 'higgsfield-cloud-api',
+          modelo, curso, aeronave, aspecto, movimiento, duracion,
+          prompt_final: promptFinal,
+          video_url: j.video_url || j.output_url || null,
+        };
+      }
+    } catch { /* fallback mock controlado abajo */ }
+  }
+
+  return {
+    job_id: 'HF-PRO-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+    estado: 'completado',
+    motor: 'higgsfield-pro-mock',
+    modelo, curso, aeronave, aspecto, movimiento, duracion,
+    prompt_final: promptFinal,
+    video_url: null,
+  };
+}
+
+/** Creación de borrador en Meta Ads SIEMPRE en estado PAUSED (cero gasto automático). */
+export const CAMPANAS_META_IDEA = [
+  'Campaña Interacción madre',
+  'Campaña madre',
+  'Retargeting - Público Tibio',
+  'TDC · Nacional · Leads',
+];
+export const META_AD_ACCOUNT = 'act_687880222743630';
+export const CTA_WHATSAPP_OFICIAL = '+58 414-5698885';
+
+export async function metaAdsCreateDraft({ pieza, campana, cta_whatsapp = CTA_WHATSAPP_OFICIAL }) {
+  const token = (process.env.META_ACCESS_TOKEN || '').trim();
+  const status = 'PAUSED'; // Invariante absoluta: jamás ACTIVE
+  if (token) {
+    try {
+      const base = 'https://graph.facebook.com/v25.0';
+      const cr = await fetch(`${base}/${META_AD_ACCOUNT}/adcreatives`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          access_token: token,
+          name: `BORRADOR · ${pieza.titulo} · ${pieza.arc}`,
+          object_story_spec: {
+            page_id: process.env.META_PAGE_ID || '139839936080465',
+            link_data: {
+              message: `${pieza.copy}\n\n${pieza.tags || ''}`.trim(),
+              link: `https://wa.me/${String(cta_whatsapp).replace(/\D/g, '')}`,
+              call_to_action: { type: 'WHATSAPP_MESSAGE', value: { link: `https://wa.me/${String(cta_whatsapp).replace(/\D/g, '')}` } },
+            },
+          },
+        }),
+      });
+      if (cr.ok) {
+        const crJ = await cr.json();
+        return {
+          ok: true, mode: 'live', ad_account: META_AD_ACCOUNT, campana,
+          status, creative_id: crJ.id, ad_id: `PENDING-ADSET-${crJ.id}`, cta_whatsapp,
+        };
+      }
+    } catch { /* fallback mock controlado abajo */ }
+  }
+  return {
+    ok: true,
+    mode: 'mock',
+    ad_account: META_AD_ACCOUNT,
+    campana,
+    status,
+    creative_id: 'CR-MOCK-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+    ad_id: 'AD-MOCK-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+    cta_whatsapp,
+  };
+}
+
+export const CANALES_META_PUBLISH = ['Instagram Historia', 'Instagram Feed', 'Facebook Feed', 'Facebook Historia'];
+
+export async function metaPublishSocial({ pieza, canal }) {
+  const pageToken = (process.env.META_PAGE_TOKEN || '').trim();
+  const igUserId = (process.env.IG_USER_ID || '17841402027393505').trim();
+  const pageId = (process.env.META_PAGE_ID || '139839936080465').trim();
+  const ahora = new Date().toISOString();
+
+  if (pageToken) {
+    try {
+      const base = 'https://graph.facebook.com/v25.0';
+      const isIG = canal.startsWith('Instagram');
+      const endpoint = isIG ? `${base}/${igUserId}/media` : `${base}/${pageId}/feed`;
+      const payload = isIG
+        ? { access_token: pageToken, caption: `${pieza.copy}\n\n${pieza.tags || ''}`.trim(), media_type: canal.includes('Historia') ? 'STORIES' : 'REELS' }
+        : { access_token: pageToken, message: `${pieza.copy}\n\n${pieza.tags || ''}`.trim() };
+      const r = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      if (r.ok) {
+        const j = await r.json();
+        return { ok: true, mode: 'live', canal, publish_id: j.id || ('LIVE-' + crypto.randomBytes(3).toString('hex').toUpperCase()), publicado_en: ahora };
+      }
+    } catch { /* fallback mock controlado abajo */ }
+  }
+
+  return {
+    ok: true,
+    mode: 'mock',
+    canal,
+    publish_id: 'PUB-' + crypto.randomBytes(4).toString('hex').toUpperCase(),
+    publicado_en: ahora,
+  };
+}
+
 

@@ -302,6 +302,35 @@ try {
   assert.equal(regen.j.pieza.formato, 'Feed');
   assert.ok(regen.j.pieza.copy.length > 20);
 
+  // ---- Fase 2: Studio PRO (Higgsfield 403 a publicista) + Meta Ads Draft (PAUSED) + Publicación Redes (RT-66) ----
+  assert.equal((await call('POST', '/api/studio/pro/higgsfield', { prompt: 'Cessna al amanecer', curso: 'PPA', aspecto: '9:16', duracion: '5s' }, pub.token)).s, 403, 'Studio PRO bloqueado 403 a publicistas de sede');
+  const proClip = await call('POST', '/api/studio/pro/higgsfield', { prompt: 'Cessna 172XP despegando en Barquisimeto', curso: 'PPA', aeronave: 'Cessna 172XP', aspecto: '9:16', movimiento: 'Tracking Despegue', duracion: '5s', sede: 'Barquisimeto' }, cco.token);
+  assert.equal(proClip.s, 201);
+  assert.equal(proClip.j.doc.ruta, `${RAIZ}/Barquisimeto/02_Material_Terminado_Studio/Studio_PRO_Higgsfield`);
+  assert.match(proClip.j.doc.arc, /^ARC-/);
+  assert.equal((await fetch(base + proClip.j.preview_url)).status, 200);
+  assert.equal((await call('POST', '/api/studio/pro/enviar-publicador', { arc: proClip.j.doc.arc }, cco.token)).s, 400, 'RT-66 bloquea enviar clip PRO sin confirmación');
+  const proPub = await call('POST', '/api/studio/pro/enviar-publicador', { arc: proClip.j.doc.arc, confirmado_cco: true }, cco.token);
+  assert.equal(proPub.s, 201);
+  const proPiezaId = proPub.j.pieza.id;
+
+  // Meta Ads Draft SIEMPRE PAUSED + RT-66
+  assert.equal((await call('POST', '/api/publicador/meta-ads-draft', { pieza_id: proPiezaId, campana: 'Campaña madre' }, cco.token)).s, 400, 'RT-66 bloquea borrador Meta Ads sin confirmación');
+  const draftRes = await call('POST', '/api/publicador/meta-ads-draft', { pieza_id: proPiezaId, campana: 'Campaña Interacción madre', confirmado_rt66: true }, cco.token);
+  assert.equal(draftRes.s, 201);
+  assert.equal(draftRes.j.draft.status, 'PAUSED', 'Meta Ads draft SIEMPRE en PAUSED');
+  assert.equal(draftRes.j.draft.ad_account, 'act_687880222743630');
+
+  // Publicación en IG/FB: bloqueo 400 sin RT-66 y publicación autorizada con bitácora
+  const sinPubRT66 = await call('POST', '/api/publicador/meta-publish', { pieza_id: proPiezaId, canal: 'Instagram Historia' }, cco.token);
+  assert.equal(sinPubRT66.s, 400, 'RT-66 bloquea publicación sin confirmación');
+  assert.equal(sinPubRT66.j.norma, 'RT-66');
+  const pubRes = await call('POST', '/api/publicador/meta-publish', { pieza_id: proPiezaId, canal: 'Instagram Historia', confirmado_rt66: true }, cco.token);
+  assert.equal(pubRes.s, 201);
+  assert.equal(pubRes.j.publicacion.canal, 'Instagram Historia');
+  assert.equal(pubRes.j.publicacion.autorizado_por, 'CCO Central');
+  assert.ok(pubRes.j.publicacion.publish_id);
+
   const saved = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'db.json'), 'utf8'));
   assert.equal(saved.tareas.find((x) => x.id === t.id).estado, ESTADOS.APROBADO, 'persistido en db.json');
   assert.ok(saved.docs.some((d) => d.arc === arc), 'documento persistido');
