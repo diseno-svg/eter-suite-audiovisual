@@ -163,6 +163,10 @@ function parseCursosExtra(raw, principal) {
   return out;
 }
 app.post('/api/repositorio/upload', auth(), subidaRepo, async (req, res) => {
+  try { await procesarSubida(req, res, req.files || []); } finally { limpiarTmp(req.files); }
+});
+/** Registro común en El Repositorio (subida por bloques y subida directa confirmada). files: [{ path, originalname, mimetype }] */
+async function procesarSubida(req, res, files) {
   try {
     // Con tarea_id: entrega de una tarea. Sin él: carga libre (curso obligatorio; Institucional = General).
     let t = tareas.find((x) => x.id === Number(req.body.tarea_id));
@@ -173,18 +177,18 @@ app.post('/api/repositorio/upload', auth(), subidaRepo, async (req, res) => {
       t = { id: 0, sede: sedeLibre, curso: req.body.curso };
     }
     if (req.user.rol === ROLES.PUBLICISTA && t.sede !== req.user.sede) return res.status(403).json({ error: 'Otra sede' });
-    if (!req.files?.length) return res.status(400).json({ error: 'Sin archivos' });
+    if (!files?.length) return res.status(400).json({ error: 'Sin archivos' });
     const cursosExtra = parseCursosExtra(req.body.cursos_extra, t.curso);
     // Flujo A (con tarea): pieza final de la sede → Entregas_Sede. Flujo B (sin tarea): crudo/B-roll → 01_Crudo_Bruto.
     const seccion = t.id ? 'entrega' : 'crudo';
     // Validar TODO antes de escribir nada (ruta, formato, curso, tipo declarado vs. real). Fotos y videos pueden venir mezclados.
-    for (const f of req.files) {
+    for (const f of files) {
       const plan = planArchivo({ sede: t.sede, curso: t.curso, originalname: f.originalname, seccion });
       const declarado = { Video: 'Videos', Foto: 'Fotos' }[req.body.tipo];
       if (declarado && declarado !== plan.tipo_archivo) return res.status(400).json({ error: `"${plan.original}" no es ${req.body.tipo}` });
     }
     const docs = [];
-    for (const f of req.files) {
+    for (const f of files) {
       const d = await svc.repositorioUpload({
         buffer: fs.readFileSync(f.path), originalname: f.originalname, mimetype: f.mimetype, seccion, sede: t.sede, curso: t.curso,
         campos: { creador: req.user.nombre, tarea_id: t.id || null, nota: (req.body.nota || '').slice(0, 300), cursos_etiquetas: cursosExtra },
@@ -204,7 +208,81 @@ app.post('/api/repositorio/upload', auth(), subidaRepo, async (req, res) => {
     persist();
     res.status(201).json({ docs });
   } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
-  finally { limpiarTmp(req.files); }
+}
+
+// ---- Subida directa (archivos pesados): URL firmada → PUT/resumable a la bóveda → confirmar en El Repositorio ----
+// Contrato según ?p=1300943 / IT-SIS-10: solicitar URL firmada, subir sin pasar por Cloud Run (límite 32 MB), notificar al terminar.
+// Aquí se simula GCS (mock). En live, Pedro reemplaza solicitud-de-URL por el helper real de ÉTER (large-uploads.js / signed-url v4).
+const MAX_PUT_SIMPLE = 500 * 1024 ** 2;
+const MAX_RESUMABLE = 5 * 1024 ** 3;
+const directas = new Map(); // uploadSessionId -> sesión
+const limpiarDirectas = () => {
+  for (const [id, s] of directas) if (s.exp < Date.now()) { try { fs.unlinkSync(s.path); } catch { /* ya no existe */ } directas.delete(id); }
+};
+setInterval(limpiarDirectas, 10 * 60 * 1000).unref(); // sesiones abandonadas: se borran al vencer
+app.post('/api/repositorio/ingesta/signed-url', auth(), (req, res) => {
+  try {
+    if (svc.LIVE) return res.status(501).json({ error: 'live: conectar el helper de URL firmada v4 de ÉTER (large-uploads.js / IT-SIS-10).' });
+    limpiarDirectas();
+    const { filename, contentType, byteSize, resumable, tarea_id, curso, sede } = req.body || {};
+    const size = Number(byteSize);
+    if (!filename || !contentType || !Number.isFinite(size) || size <= 0) return res.status(400).json({ error: 'filename, contentType y byteSize son obligatorios.' });
+    if (size > MAX_RESUMABLE) return res.status(400).json({ error: 'Archivo mayor a 5 GB: no permitido.' });
+    if (size > MAX_PUT_SIMPLE && resumable !== true) return res.status(400).json({ error: 'Más de 500 MB exige subida reanudable (resumable: true).' });
+    let t = tareas.find((x) => x.id === Number(tarea_id));
+    if (tarea_id && !t) return res.status(404).json({ error: 'Tarea no existe' });
+    if (!t) {
+      if (!normCurso(curso)) return res.status(400).json({ error: 'Curso inválido' });
+      t = { id: 0, sede: req.user.rol === ROLES.CCO ? sede : req.user.sede, curso };
+    }
+    if (req.user.rol === ROLES.PUBLICISTA && t.sede !== req.user.sede) return res.status(403).json({ error: 'Otra sede' });
+    planArchivo({ sede: t.sede, curso: t.curso, originalname: filename, seccion: t.id ? 'entrega' : 'crudo' }); // valida formato/ruta antes de dar permiso
+    const id = 'sess_' + crypto.randomBytes(8).toString('hex');
+    const ruta = path.join(UPLOAD_TMP, `direct-${id}.part`);
+    fs.writeFileSync(ruta, Buffer.alloc(0));
+    directas.set(id, { id, path: ruta, user: req.user.nombre, filename, contentType, byteSize: size, resumable: resumable === true, recibido: 0, exp: Date.now() + (resumable === true ? 1800 : 900) * 1000 });
+    const url = `/api/mock-gcs/${id}`;
+    res.status(201).json(resumable === true
+      ? { uploadSessionId: id, sessionUri: url, modo: 'resumable', expiresInSeconds: 1800 }
+      : { uploadSessionId: id, uploadUrl: url, modo: 'put_directo', expiresInSeconds: 900 });
+  } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
+});
+
+// Simula el endpoint de GCS (la "firma" es el id de sesión; no usa cabecera de usuario, igual que una URL firmada real).
+app.put('/api/mock-gcs/:id', express.raw({ type: () => true, limit: '64mb' }), (req, res) => {
+  const s = directas.get(req.params.id);
+  if (!s || s.exp < Date.now()) return res.status(403).json({ error: 'URL firmada vencida o inválida' });
+  const cr = String(req.headers['content-range'] || '');
+  const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+  if (!s.resumable) { // PUT simple: todo el archivo en un bloque
+    if (String(req.headers['content-type'] || '').split(';')[0] !== s.contentType) return res.status(403).json({ error: 'Content-Type distinto al firmado' });
+    fs.writeFileSync(s.path, body); s.recibido = body.length;
+    return res.status(200).end();
+  }
+  const consulta = /^bytes \*\/(\d+|\*)$/.exec(cr);
+  if (consulta || !body.length) { // consulta de estado para reanudar
+    return s.recibido >= s.byteSize ? res.status(200).end() : (s.recibido ? res.set('Range', `bytes=0-${s.recibido - 1}`) : res).status(308).end();
+  }
+  const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(cr);
+  if (!m || Number(m[3]) !== s.byteSize) return res.status(400).json({ error: 'Content-Range inválido' });
+  if (Number(m[1]) !== s.recibido) { // GCS responde con lo que realmente tiene para que el cliente reanude desde ahí
+    return (s.recibido ? res.set('Range', `bytes=0-${s.recibido - 1}`) : res).status(308).end();
+  }
+  fs.appendFileSync(s.path, body); s.recibido += body.length;
+  if (s.recibido >= s.byteSize) return res.status(200).end();
+  return res.set('Range', `bytes=0-${s.recibido - 1}`).status(308).end();
+});
+
+app.post('/api/repositorio/ingesta/confirmar', auth(), async (req, res) => {
+  const { uploadSessionId, nombreOriginal, contentType, byteSize, cursoCodigo, cursos_extra, nota, tarea_id, sede } = req.body || {};
+  const s = directas.get(uploadSessionId);
+  if (!s || s.user !== req.user.nombre) return res.status(404).json({ error: 'Sesión de subida no encontrada o vencida.' });
+  const real = fs.existsSync(s.path) ? fs.statSync(s.path).size : 0;
+  if (real !== s.byteSize || (byteSize != null && Number(byteSize) !== real)) return res.status(400).json({ error: `Subida incompleta: ${real} de ${s.byteSize} bytes recibidos.` });
+  req.body = { tarea_id, curso: cursoCodigo, sede, nota, cursos_extra };
+  const file = { path: s.path, originalname: nombreOriginal || s.filename, mimetype: contentType || s.contentType };
+  try { await procesarSubida(req, res, [file]); }
+  finally { directas.delete(s.id); limpiarTmp([file]); }
 });
 
 // ---- Studio: pieza terminada aprobada → 02_Material_Terminado_Studio/{destino} ----

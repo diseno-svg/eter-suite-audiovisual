@@ -16,6 +16,8 @@ const ACCEPT = '.jpg,.jpeg,.png,.heic,.heif,.mp4,.mov';
 // puede limitar cada petición a ~32 MB; por eso se corta por cantidad Y por tamaño.
 const MAX_LOTE_ARCHIVOS = 20;
 const MAX_LOTE_BYTES = 28 * 1024 * 1024;
+// Archivos pesados (réflex grandes, videos): subida directa a la bóveda con URL firmada, uno por uno, sin pasar por Cloud Run.
+const UMBRAL_DIRECTA = 20 * 1024 * 1024;
 
 const fmtTam = (b) => (b >= 1073741824 ? `${(b / 1073741824).toFixed(2)} GB` : b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`);
 const claveArchivo = (f) => `${f.name}|${f.size}|${f.lastModified}`;
@@ -24,12 +26,14 @@ function armarLotes(items) {
   const lotes = [];
   let actual = [];
   let bytes = 0;
+  const cerrar = () => { if (actual.length) lotes.push(actual); actual = []; bytes = 0; };
   for (const it of items) {
     const sz = it.file.size;
-    if (actual.length && (actual.length >= MAX_LOTE_ARCHIVOS || bytes + sz > MAX_LOTE_BYTES)) { lotes.push(actual); actual = []; bytes = 0; }
+    if (sz >= UMBRAL_DIRECTA) { cerrar(); lotes.push([it]); continue; }
+    if (actual.length && (actual.length >= MAX_LOTE_ARCHIVOS || bytes + sz > MAX_LOTE_BYTES)) cerrar();
     actual.push(it); bytes += sz;
   }
-  if (actual.length) lotes.push(actual);
+  cerrar();
   return lotes;
 }
 
@@ -77,7 +81,9 @@ export default function SubirModal({ evento, onClose, onDone }) {
     const bytesLote = lote.reduce((a, i) => a + i.file.size, 0);
     patch(ids, { estado: 'subiendo', error: '' });
     const extra = { tarea_id: evento?.id, curso: carrera, nota, cursos_extra: extras.filter((c) => c !== carrera).join(',') };
-    const r = await api.upload(lote.map((i) => i.file), extra, (p) => setPct(Math.round(((hechosBytes + (bytesLote * p) / 100) / totalBytes) * 100)));
+    const onProg = (p) => setPct(Math.round(((hechosBytes + (bytesLote * p) / 100) / totalBytes) * 100));
+    const directa = lote.length === 1 && lote[0].file.size >= UMBRAL_DIRECTA;
+    const r = directa ? await api.subidaDirecta(lote[0].file, extra, onProg) : await api.upload(lote.map((i) => i.file), extra, onProg);
     r.docs.forEach((d, idx) => patch([lote[idx].id], { estado: 'ok', arc: d.arc, duplicado: d.duplicado }));
     return bytesLote;
   };
@@ -147,7 +153,7 @@ export default function SubirModal({ evento, onClose, onDone }) {
       {items.length > 0 && (
         <div style={{ marginTop: 8, border: '1px solid #E2E8F0', borderRadius: 10, background: '#F8FAFC' }}>
           <div style={{ display: 'flex', alignItems: 'center', padding: '6px 10px', fontSize: 12.5, borderBottom: '1px solid #E2E8F0' }}>
-            <span className="mut">Se suben por bloques automáticos (máx. {MAX_LOTE_ARCHIVOS} archivos / {Math.round(MAX_LOTE_BYTES / 1048576)} MB)</span>
+            <span className="mut">Fotos livianas por bloques (máx. {MAX_LOTE_ARCHIVOS} archivos / {Math.round(MAX_LOTE_BYTES / 1048576)} MB) · archivos de {Math.round(UMBRAL_DIRECTA / 1048576)} MB o más: subida directa a la bóveda</span>
             {!busy && <button style={{ marginLeft: 'auto', padding: '2px 8px', fontSize: 12 }} onClick={() => { setItems([]); setFin(false); setRechazados(0); setPct(0); }}>Vaciar</button>}
           </div>
           <div style={{ maxHeight: 150, overflowY: 'auto', padding: '4px 10px', fontSize: 12 }}>

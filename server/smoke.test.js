@@ -361,6 +361,42 @@ try {
   assert.deepEqual(rDup.j.docs[0].cursos_etiquetas, ['TDC', 'TMA', 'PPA'], 'archivo duplicado: se suman etiquetas sin duplicar');
   assert.equal(fs.readdirSync(path.join(DATA_DIR, 'tmp_uploads')).length, 0, 'los temporales de subida se borran');
 
+  // ---- Subida directa (URL firmada · mock GCS): PUT simple, resumable con reanudación y validaciones ----
+  const sol = (b, tok = pub.token) => call('POST', '/api/repositorio/ingesta/signed-url', b, tok);
+  assert.equal((await sol({ filename: 'x.exe', contentType: 'application/x', byteSize: 10, curso: 'TMA' })).s, 400, 'formato no permitido ni para pedir URL');
+  assert.equal((await sol({ filename: 'v.mp4', contentType: 'video/mp4', byteSize: 6 * 1024 ** 3, resumable: true, curso: 'TMA' })).s, 400, 'más de 5 GB');
+  assert.equal((await sol({ filename: 'v.mp4', contentType: 'video/mp4', byteSize: 600 * 1024 ** 2, curso: 'TMA' })).s, 400, 'más de 500 MB exige resumable');
+  assert.equal((await sol({ filename: 'v.mp4', contentType: 'video/mp4', byteSize: 10, curso: 'TMA', sede: 'Caracas' }, pub.token)).s, 201, 'publicista: la sede se toma de su perfil');
+  // PUT simple
+  const bufS = Buffer.from('video-pesado-simple-'.repeat(40));
+  const sS = (await sol({ filename: 'pesado.mp4', contentType: 'video/mp4', byteSize: bufS.length, curso: 'TMA' })).j;
+  assert.equal(sS.modo, 'put_directo');
+  assert.equal((await fetch(base + sS.uploadUrl, { method: 'PUT', headers: { 'Content-Type': 'image/jpeg' }, body: bufS })).status, 403, 'Content-Type distinto al firmado');
+  assert.equal((await fetch(base + sS.uploadUrl, { method: 'PUT', headers: { 'Content-Type': 'video/mp4' }, body: bufS })).status, 200);
+  const cS = await call('POST', '/api/repositorio/ingesta/confirmar', { uploadSessionId: sS.uploadSessionId, nombreOriginal: 'pesado.mp4', contentType: 'video/mp4', byteSize: bufS.length, cursoCodigo: 'TMA', cursos_extra: 'PPA' }, pub.token);
+  assert.equal(cS.s, 201);
+  assert.match(cS.j.docs[0].nombre_final, /^VLN_TMA_VIDEO-CRUDO_\d{8}_[A-Z2-9]{5}\.mp4$/);
+  assert.deepEqual(cS.j.docs[0].cursos_etiquetas, ['PPA']);
+  // Resumable en 3 bloques con corte y reanudación
+  const bufR = Buffer.alloc(600 * 1024, 7); const CH = 256 * 1024;
+  const sR = (await sol({ filename: 'master.mov', contentType: 'video/quicktime', byteSize: bufR.length, resumable: true, curso: 'DDV' })).j;
+  assert.equal(sR.modo, 'resumable');
+  const putR = (ini, fin) => fetch(base + sR.sessionUri, { method: 'PUT', headers: { 'Content-Range': `bytes ${ini}-${fin - 1}/${bufR.length}` }, body: bufR.subarray(ini, fin) });
+  const r1 = await putR(0, CH);
+  assert.equal(r1.status, 308); assert.equal(r1.headers.get('range'), `bytes=0-${CH - 1}`);
+  const rSalto = await putR(2 * CH, bufR.length); // el cliente "perdió" un bloque: la bóveda indica dónde reanudar
+  assert.equal(rSalto.status, 308); assert.equal(rSalto.headers.get('range'), `bytes=0-${CH - 1}`);
+  const estado = await fetch(base + sR.sessionUri, { method: 'PUT', headers: { 'Content-Range': `bytes */${bufR.length}` } });
+  assert.equal(estado.status, 308); assert.equal(estado.headers.get('range'), `bytes=0-${CH - 1}`);
+  assert.equal((await putR(CH, 2 * CH)).status, 308);
+  assert.equal((await call('POST', '/api/repositorio/ingesta/confirmar', { uploadSessionId: sR.uploadSessionId, nombreOriginal: 'master.mov', contentType: 'video/quicktime', byteSize: bufR.length, cursoCodigo: 'DDV' }, pub.token)).s, 400, 'confirmar con subida incompleta');
+  assert.equal((await putR(2 * CH, bufR.length)).status, 200);
+  const cR = await call('POST', '/api/repositorio/ingesta/confirmar', { uploadSessionId: sR.uploadSessionId, nombreOriginal: 'master.mov', contentType: 'video/quicktime', byteSize: bufR.length, cursoCodigo: 'DDV' }, pub.token);
+  assert.equal(cR.s, 201);
+  assert.equal(cR.j.docs[0].bytes, bufR.length);
+  assert.equal((await call('POST', '/api/repositorio/ingesta/confirmar', { uploadSessionId: sR.uploadSessionId }, pub.token)).s, 404, 'la sesión no se reutiliza');
+  assert.equal(fs.readdirSync(path.join(DATA_DIR, 'tmp_uploads')).length, 1, 'solo queda la sesión abandonada a propósito (vence y se limpia sola); las confirmadas no dejan temporales');
+
   const saved = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'db.json'), 'utf8'));
   assert.equal(saved.tareas.find((x) => x.id === t.id).estado, ESTADOS.APROBADO, 'persistido en db.json');
   assert.ok(saved.docs.some((d) => d.arc === arc), 'documento persistido');

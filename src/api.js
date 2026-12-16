@@ -1,5 +1,7 @@
 ﻿// Servicio cliente: único punto de contacto con los contratos JSON del backend.
 let token = sessionStorage.getItem('eter_token') || '';
+const CHUNK_RESUMABLE = 8 * 1024 * 1024; // múltiplo de 256 KiB (exigido por la subida reanudable de GCS)
+const DIRECTA_RESUMABLE_DESDE = 100 * 1024 * 1024;
 export const getUser = () => JSON.parse(sessionStorage.getItem('eter_user') || 'null');
 
 async function req(method, url, body, isForm) {
@@ -56,6 +58,58 @@ export const api = {
       x.onerror = () => reject(new Error('Error de red'));
       x.send(f);
     });
+  },
+  /**
+   * Subida directa a la bóveda con URL firmada (archivos pesados, sin pasar por Cloud Run: límite 32 MB).
+   * Contrato ?p=1300943 / IT-SIS-10: 1) pedir URL firmada  2) PUT simple (≤100 MB aquí) o resumable en bloques múltiplos de 256 KiB
+   * con reanudación  3) confirmar en El Repositorio. Devuelve { docs: [doc] } igual que upload().
+   */
+  async subidaDirecta(file, extra = {}, onProgress = () => {}) {
+    const contentType = file.type || (/\.mov$/i.test(file.name) ? 'video/quicktime' : /\.mp4$/i.test(file.name) ? 'video/mp4' : /\.png$/i.test(file.name) ? 'image/png' : /\.hei[cf]$/i.test(file.name) ? 'image/heic' : 'image/jpeg');
+    const resumable = file.size > DIRECTA_RESUMABLE_DESDE;
+    const ses = await req('POST', '/api/repositorio/ingesta/signed-url', {
+      filename: file.name, contentType, byteSize: file.size, resumable,
+      tarea_id: extra.tarea_id, curso: extra.curso, sede: extra.sede,
+    });
+    if (ses.modo === 'put_directo') {
+      await new Promise((resolve, reject) => {
+        const x = new XMLHttpRequest();
+        x.open('PUT', ses.uploadUrl);
+        x.setRequestHeader('Content-Type', contentType);
+        x.upload.onprogress = (e) => e.lengthComputable && onProgress(Math.round((e.loaded / e.total) * 100));
+        x.onload = () => (x.status >= 200 && x.status < 300 ? resolve() : reject(new Error(`La bóveda rechazó la subida (${x.status})`)));
+        x.onerror = () => reject(new Error('Error de red al subir a la bóveda'));
+        x.send(file);
+      });
+    } else {
+      const put = (body, headers) => fetch(ses.sessionUri, { method: 'PUT', headers, body });
+      const total = file.size;
+      let offset = 0;
+      let fallos = 0;
+      while (offset < total) {
+        const fin = Math.min(offset + CHUNK_RESUMABLE, total);
+        try {
+          const r = await put(file.slice(offset, fin), { 'Content-Range': `bytes ${offset}-${fin - 1}/${total}` });
+          if (r.status === 200 || r.status === 201) { offset = total; break; }
+          if (r.status !== 308) throw new Error(`La bóveda respondió ${r.status}`);
+          const rg = /bytes=0-(\d+)/.exec(r.headers.get('Range') || '');
+          offset = rg ? Number(rg[1]) + 1 : 0;
+        } catch (e) {
+          if (++fallos > 4) throw e;
+          // Reanudación tras corte de red: se pregunta a la bóveda hasta dónde llegó.
+          const st = await put(new Blob([]), { 'Content-Range': `bytes */${total}` }).catch(() => null);
+          if (st?.status === 200 || st?.status === 201) { offset = total; break; }
+          const rg = st && /bytes=0-(\d+)/.exec(st.headers.get('Range') || '');
+          offset = rg ? Number(rg[1]) + 1 : 0;
+        }
+        onProgress(Math.round((offset / total) * 100));
+      }
+    }
+    onProgress(100);
+    return req('POST', '/api/repositorio/ingesta/confirmar', {
+      uploadSessionId: ses.uploadSessionId, nombreOriginal: file.name, contentType, byteSize: file.size,
+      cursoCodigo: extra.curso, tarea_id: extra.tarea_id, sede: extra.sede, nota: extra.nota, cursos_extra: extra.cursos_extra,
+    }).then((doc) => ({ docs: doc.docs }));
   },
   status: (tarea_id, estado, extra = {}) => req('POST', '/api/airtable/tarea-status', { tarea_id, estado, ...extra }),
   guion: (curso, tema) => req('POST', '/api/mentor/guion', { curso, tema }),
