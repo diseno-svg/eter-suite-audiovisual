@@ -20,7 +20,7 @@ export default function Entregas({ refresh, filtro, sede }) {
   useEffect(() => { cargar(); }, [cargar, refresh]);
 
   const q = filtro.trim().toLowerCase();
-  const vis = docs.filter((d) => !q || `${d.arc} ${d.archivo} ${d.nombre_final || ''} ${d.nombre_original_origen || ''} ${d.curso} ${d.nota || ''}`.toLowerCase().includes(q));
+  const vis = docs.filter((d) => !q || `${d.arc} ${d.archivo} ${d.nombre_final || ''} ${d.nombre_original_origen || ''} ${d.curso} ${(d.cursos_etiquetas || []).join(' ')} ${d.nota || ''}`.toLowerCase().includes(q));
 
   const toggle = (arc) => setSel((prev) => (prev.includes(arc) ? prev.filter((x) => x !== arc) : [...prev, arc]));
   const linkAbs = (u) => `${location.origin}${u}`;
@@ -107,7 +107,7 @@ export default function Entregas({ refresh, filtro, sede }) {
             </div>
             <div><b>{d.nombre_final || d.archivo}</b></div>
             {d.nombre_original_origen && <div className="mut">Original: {d.nombre_original_origen}</div>}
-            <div className="mut">{d.sede} · {cursoLabel(d.curso)} · {d.tipo_archivo || d.tipo || 'Archivo'} · {(d.bytes / 1048576).toFixed(2)} MB</div>
+            <div className="mut">{d.sede} · {cursoLabel(d.curso)}{(d.cursos_etiquetas || []).length ? ` + ${d.cursos_etiquetas.map(cursoLabel).join(' + ')}` : ''} · {d.tipo_archivo || d.tipo || 'Archivo'} · {(d.bytes / 1048576).toFixed(2)} MB</div>
             {d.nota && <div className="mut">📝 {d.nota}</div>}
             <div className="row" style={{ marginTop: 8 }}>
               <button disabled={busy} onClick={() => generarAlbum([d.arc], `${cursoLabel(d.curso)} · ${d.sede}`)}>

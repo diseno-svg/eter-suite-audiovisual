@@ -1,4 +1,4 @@
-﻿// Prueba end-to-end de la API: node server/smoke.test.js (Node >= 18)
+// Prueba end-to-end de la API: node server/smoke.test.js (Node >= 18)
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -330,6 +330,36 @@ try {
   assert.equal(pubRes.j.publicacion.canal, 'Instagram Historia');
   assert.equal(pubRes.j.publicacion.autorizado_por, 'CCO Central');
   assert.ok(pubRes.j.publicacion.publish_id);
+
+  // ---- Subida mixta + práctica conjunta (etiquetas) + lotes ----
+  const realPng2 = await sharp({ create: { width: 8, height: 8, channels: 3, background: { r: 1, g: 2, b: 3 } } }).png().toBuffer();
+  const mixto = new FormData();
+  mixto.append('curso', 'DDV'); mixto.append('cursos_extra', 'TDC,DDV,TMA'); mixto.append('nota', 'Práctica conjunta TDC y DDV');
+  mixto.append('files', new Blob([Buffer.from('foto-reflex-1')]), 'DSC_0001.jpg');
+  mixto.append('files', new Blob([Buffer.from('clip-mixto-1')]), 'clip.mp4');
+  mixto.append('files', new Blob([realPng2]), 'captura.png');
+  const rMix = await call('POST', '/api/repositorio/upload', null, pub.token, mixto);
+  assert.equal(rMix.s, 201, 'fotos y videos en la misma petición (sin tipo)');
+  assert.equal(rMix.j.docs.length, 3);
+  assert.deepEqual(rMix.j.docs.map((d) => d.tipo_archivo).sort(), ['Fotos', 'Fotos', 'Videos']);
+  assert.ok(rMix.j.docs.every((d) => d.curso === 'DDV' && d.ruta.includes('/DDV')), 'una sola carpeta: la del curso principal');
+  assert.ok(rMix.j.docs.every((d) => JSON.stringify(d.cursos_etiquetas) === JSON.stringify(['TDC', 'TMA'])), 'etiquetas sin el principal ni repetidos');
+  const badTag = new FormData(); badTag.append('curso', 'DDV'); badTag.append('cursos_extra', 'XYZ'); badTag.append('files', new Blob([Buffer.from('x')]), 'a.jpg');
+  assert.equal((await call('POST', '/api/repositorio/upload', null, pub.token, badTag)).s, 400, 'etiqueta de curso inválida');
+  const muchos = new FormData(); muchos.append('curso', 'DDV');
+  for (let k = 0; k < 31; k++) muchos.append('files', new Blob([Buffer.from('m' + k)]), `m${k}.jpg`);
+  const rMuchos = await call('POST', '/api/repositorio/upload', null, pub.token, muchos);
+  assert.equal(rMuchos.s, 400, 'más de 30 archivos por petición: error JSON claro, no HTML');
+  assert.ok(String(rMuchos.j.error).includes('bloques'));
+  const lote = new FormData(); lote.append('curso', 'DDV');
+  for (let k = 0; k < 25; k++) lote.append('files', new Blob([Buffer.from('lote-' + k)]), `L${k}.jpg`);
+  assert.equal((await call('POST', '/api/repositorio/upload', null, pub.token, lote)).j.docs.length, 25, 'lote grande (25) sube completo');
+  const dupTag = new FormData(); dupTag.append('curso', 'DDV'); dupTag.append('cursos_extra', 'PPA');
+  dupTag.append('files', new Blob([Buffer.from('foto-reflex-1')]), 'DSC_0001.jpg');
+  const rDup = await call('POST', '/api/repositorio/upload', null, pub.token, dupTag);
+  assert.equal(rDup.j.docs[0].duplicado, true);
+  assert.deepEqual(rDup.j.docs[0].cursos_etiquetas, ['TDC', 'TMA', 'PPA'], 'archivo duplicado: se suman etiquetas sin duplicar');
+  assert.equal(fs.readdirSync(path.join(DATA_DIR, 'tmp_uploads')).length, 0, 'los temporales de subida se borran');
 
   const saved = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'db.json'), 'utf8'));
   assert.equal(saved.tareas.find((x) => x.id === t.id).estado, ESTADOS.APROBADO, 'persistido en db.json');

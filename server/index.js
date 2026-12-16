@@ -10,7 +10,7 @@ import { SEDES, CURSOS, ESTADOS, ROLES } from '../shared/constants.js';
 import * as svc from './services.js';
 import { seedTareas, seedPiezas, REFS } from './seed.js';
 import { PUBLICISTA_SEDE } from '../shared/itinerario.js';
-import { db, save } from './store.js';
+import { db, save, DATA_DIR } from './store.js';
 import { planArchivo, normCurso, ErrorRepo } from './repositorio.js';
 import { analizarDoc, analizarVisualLive, destinoPara } from './analisis.js';
 import { prepararDescarga, formatoUniversalDe, esVideoDoc, extDe, retocarImagenIA } from './media.js';
@@ -129,7 +129,40 @@ app.delete('/api/tareas/:id', auth([ROLES.CCO]), (req, res) => {
 });
 
 // ---- Contratos de integración ----
-app.post('/api/repositorio/upload', auth(), upload.array('files', 20), async (req, res) => {
+// Subida de Repositorio: a disco temporal (no a RAM) para no tumbar el contenedor con lotes pesados.
+const UPLOAD_TMP = path.join(DATA_DIR, 'tmp_uploads');
+fs.mkdirSync(UPLOAD_TMP, { recursive: true });
+const MAX_ARCHIVOS_POR_PETICION = 30;
+const uploadDisk = multer({
+  storage: multer.diskStorage({
+    destination: (_q, _f, cb) => cb(null, UPLOAD_TMP),
+    filename: (_q, f, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(6).toString('hex')}${path.extname(f.originalname || '').toLowerCase()}`),
+  }),
+  limits: { fileSize: 4 * 1024 ** 3, files: MAX_ARCHIVOS_POR_PETICION },
+});
+const limpiarTmp = (files) => { for (const f of files || []) { try { if (f.path) fs.unlinkSync(f.path); } catch { /* ya borrado */ } } };
+const subidaRepo = (req, res, next) => uploadDisk.array('files', MAX_ARCHIVOS_POR_PETICION)(req, res, (err) => {
+  if (!err) return next();
+  const lim = err instanceof multer.MulterError;
+  res.status(lim ? 400 : 500).json({ error: lim ? `Demasiados archivos en una sola petición (máx. ${MAX_ARCHIVOS_POR_PETICION}). La app sube por bloques automáticamente.` : err.message });
+});
+/** Cursos extra (etiquetas) de una práctica conjunta: acepta "TDC,DDV" o JSON. El principal se excluye y se validan contra el catálogo. */
+function parseCursosExtra(raw, principal) {
+  let lista = [];
+  if (Array.isArray(raw)) lista = raw;
+  else if (typeof raw === 'string' && raw.trim()) {
+    try { const j = JSON.parse(raw); lista = Array.isArray(j) ? j : String(raw).split(','); } catch { lista = raw.split(','); }
+  }
+  const p = normCurso(principal);
+  const out = [];
+  for (const c of lista) {
+    const n = normCurso(String(c).trim());
+    if (!n) throw new ErrorRepo(`Curso inválido en etiquetas: ${c}`);
+    if (n !== p && !out.includes(n)) out.push(n);
+  }
+  return out;
+}
+app.post('/api/repositorio/upload', auth(), subidaRepo, async (req, res) => {
   try {
     // Con tarea_id: entrega de una tarea. Sin él: carga libre (curso obligatorio; Institucional = General).
     let t = tareas.find((x) => x.id === Number(req.body.tarea_id));
@@ -141,9 +174,10 @@ app.post('/api/repositorio/upload', auth(), upload.array('files', 20), async (re
     }
     if (req.user.rol === ROLES.PUBLICISTA && t.sede !== req.user.sede) return res.status(403).json({ error: 'Otra sede' });
     if (!req.files?.length) return res.status(400).json({ error: 'Sin archivos' });
+    const cursosExtra = parseCursosExtra(req.body.cursos_extra, t.curso);
     // Flujo A (con tarea): pieza final de la sede → Entregas_Sede. Flujo B (sin tarea): crudo/B-roll → 01_Crudo_Bruto.
     const seccion = t.id ? 'entrega' : 'crudo';
-    // Validar TODO antes de escribir nada (ruta, formato, curso, tipo declarado vs. real).
+    // Validar TODO antes de escribir nada (ruta, formato, curso, tipo declarado vs. real). Fotos y videos pueden venir mezclados.
     for (const f of req.files) {
       const plan = planArchivo({ sede: t.sede, curso: t.curso, originalname: f.originalname, seccion });
       const declarado = { Video: 'Videos', Foto: 'Fotos' }[req.body.tipo];
@@ -151,10 +185,15 @@ app.post('/api/repositorio/upload', auth(), upload.array('files', 20), async (re
     }
     const docs = [];
     for (const f of req.files) {
-      docs.push(await svc.repositorioUpload({
-        buffer: f.buffer, originalname: f.originalname, mimetype: f.mimetype, seccion, sede: t.sede, curso: t.curso,
-        campos: { creador: req.user.nombre, tarea_id: t.id || null, nota: (req.body.nota || '').slice(0, 300) },
-      }));
+      const d = await svc.repositorioUpload({
+        buffer: fs.readFileSync(f.path), originalname: f.originalname, mimetype: f.mimetype, seccion, sede: t.sede, curso: t.curso,
+        campos: { creador: req.user.nombre, tarea_id: t.id || null, nota: (req.body.nota || '').slice(0, 300), cursos_etiquetas: cursosExtra },
+      });
+      if (d.duplicado && cursosExtra.length) { // mismo contenido ya archivado: se suman las etiquetas, sin duplicar el archivo
+        const orig = svc.getDoc(d.arc);
+        if (orig) { orig.cursos_etiquetas = [...new Set([...(orig.cursos_etiquetas || []), ...cursosExtra])]; d.cursos_etiquetas = orig.cursos_etiquetas; }
+      }
+      docs.push(d);
     }
     // Material final: si está ligado a un evento, queda registrado y entregado directo (sin ciclo de rechazo).
     if (t.id) {
@@ -165,6 +204,7 @@ app.post('/api/repositorio/upload', auth(), upload.array('files', 20), async (re
     persist();
     res.status(201).json({ docs });
   } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
+  finally { limpiarTmp(req.files); }
 });
 
 // ---- Studio: pieza terminada aprobada → 02_Material_Terminado_Studio/{destino} ----
