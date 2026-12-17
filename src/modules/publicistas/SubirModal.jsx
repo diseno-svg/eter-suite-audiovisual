@@ -7,6 +7,12 @@ export const CARRERAS = [
   ['Despacho de Vuelo', 'DDV'], ['Inglés', 'ING'], ['CIA', 'CIA'], ['Institucional / General', 'Institucional'],
 ];
 
+export const EVENTOS_TIPO = [
+  'Graduación', 'Práctica', 'Clase', 'Instalaciones', 'Aeronaves', 'Evento institucional', 'Testimonial', 'Navidad',
+];
+
+const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
+
 // Fotos y videos pueden mezclarse en la misma selección (extensiones explícitas: lo que el Repositorio acepta).
 const RX_VALIDO = /\.(jpe?g|png|heic|heif|mp4|mov)$/i;
 const RX_VIDEO = /\.(mp4|mov)$/i;
@@ -41,7 +47,11 @@ function armarLotes(items) {
 export default function SubirModal({ evento, onClose, onDone }) {
   const [carrera, setCarrera] = useState(evento ? CARRERAS.find((c) => c[1] === evento.curso)?.[1] || 'Institucional' : 'PPA');
   const [extras, setExtras] = useState([]); // cursos adicionales (práctica conjunta): quedan como etiquetas
+  const [eventoTipo, setEventoTipo] = useState('');
   const [nota, setNota] = useState('');
+  const [crearAlbum, setCrearAlbum] = useState(!evento);
+  const [albumTitulo, setAlbumTitulo] = useState('');
+  const [albumCreado, setAlbumCreado] = useState(null);
   const [items, setItems] = useState([]); // { id, file, estado: pendiente|subiendo|ok|error, arc, error }
   const [rechazados, setRechazados] = useState(0);
   const [over, setOver] = useState(false);
@@ -51,6 +61,7 @@ export default function SubirModal({ evento, onClose, onDone }) {
   const [fin, setFin] = useState(false);
   const input = useRef();
   const seq = useRef(0);
+  const albumCodigoRef = useRef('');
 
   const stats = useMemo(() => {
     const fotos = items.filter((i) => !RX_VIDEO.test(i.file.name)).length;
@@ -76,14 +87,43 @@ export default function SubirModal({ evento, onClose, onDone }) {
   const toggleExtra = (c) => setExtras((prev) => (prev.includes(c) ? prev.filter((x) => x !== c) : [...prev, c]));
   const patch = (ids, cambio) => setItems((prev) => prev.map((i) => (ids.includes(i.id) ? { ...i, ...(typeof cambio === 'function' ? cambio(i) : cambio) } : i)));
 
-  const subirLote = async (lote, base, totalBytes, hechosBytes) => {
+  const tituloAlbumSugerido = useMemo(() => {
+    const base = eventoTipo || nota.trim() || 'Cobertura';
+    const cursos = [carrera, ...extras].join('+');
+    return `${base} · ${cursos} · ${new Date().toISOString().slice(0, 10)}`;
+  }, [eventoTipo, nota, carrera, extras]);
+
+  const subirLote = async (lote, _base, totalBytes, hechosBytes) => {
     const ids = lote.map((i) => i.id);
     const bytesLote = lote.reduce((a, i) => a + i.file.size, 0);
     patch(ids, { estado: 'subiendo', error: '' });
-    const extra = { tarea_id: evento?.id, curso: carrera, nota, cursos_extra: extras.filter((c) => c !== carrera).join(',') };
+    const tituloFinal = crearAlbum ? (albumTitulo.trim() || tituloAlbumSugerido) : '';
+    const extra = {
+      tarea_id: evento?.id,
+      curso: carrera,
+      nota,
+      evento_tipo: eventoTipo,
+      cursos_extra: extras.filter((c) => c !== carrera).join(','),
+      ...(tituloFinal ? { album_titulo: tituloFinal } : {}),
+      ...(albumCodigoRef.current ? { album_codigo: albumCodigoRef.current } : {}),
+    };
     const onProg = (p) => setPct(Math.round(((hechosBytes + (bytesLote * p) / 100) / totalBytes) * 100));
     const directa = lote.length === 1 && lote[0].file.size >= UMBRAL_DIRECTA;
-    const r = directa ? await api.subidaDirecta(lote[0].file, extra, onProg) : await api.upload(lote.map((i) => i.file), extra, onProg);
+    let r;
+    let ultimoErr;
+    for (let intento = 1; intento <= 3; intento++) {
+      try {
+        r = directa ? await api.subidaDirecta(lote[0].file, extra, onProg) : await api.upload(lote.map((i) => i.file), extra, onProg);
+        ultimoErr = null;
+        break;
+      } catch (e) {
+        ultimoErr = e;
+        if (/inválido|no permitido|Otra sede|403|400/i.test(e.message || '') || intento === 3) throw e;
+        await esperar(intento * 2500);
+      }
+    }
+    if (ultimoErr) throw ultimoErr;
+    if (r.album?.codigo) { albumCodigoRef.current = r.album.codigo; setAlbumCreado(r.album); }
     r.docs.forEach((d, idx) => patch([lote[idx].id], { estado: 'ok', arc: d.arc, duplicado: d.duplicado }));
     return bytesLote;
   };
@@ -94,6 +134,8 @@ export default function SubirModal({ evento, onClose, onDone }) {
     setBusy(true); setErr(''); setPct(0); setFin(false);
     const totalBytes = cola.reduce((a, i) => a + i.file.size, 0) || 1;
     let hechos = 0;
+    let wake = null;
+    try { wake = await navigator.wakeLock?.request('screen'); } catch { /* opcional */ }
     try {
       for (const lote of armarLotes(cola)) {
         try {
@@ -111,7 +153,10 @@ export default function SubirModal({ evento, onClose, onDone }) {
       setPct(100);
       setFin(true);
       onDone();
-    } finally { setBusy(false); }
+    } finally {
+      try { await wake?.release(); } catch { /* opcional */ }
+      setBusy(false);
+    }
   };
 
   const cerrar = () => { if (!busy) onClose(); };
@@ -137,8 +182,29 @@ export default function SubirModal({ evento, onClose, onDone }) {
       </div>
       {extras.length > 0 && <p className="mut" style={{ margin: '4px 0 0' }}>Se archiva en la carpeta de <b>{carrera}</b> y queda etiquetado con: {extras.join(' + ')}.</p>}
 
+      <label className="l">Tipo de evento / Etiqueta descriptiva (para nombrar y buscar)</label>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+        {EVENTOS_TIPO.map((ev) => (
+          <button key={ev} type="button" disabled={busy} className={eventoTipo === ev ? 'gold' : ''} style={{ padding: '4px 10px', fontSize: 12.5 }}
+            onClick={() => setEventoTipo((p) => (p === ev ? '' : ev))}>
+            {eventoTipo === ev ? '✓ ' : ''}{ev}</button>))}
+      </div>
+
       <label className="l">Nota u observación (opcional)</label>
-      <textarea rows={2} maxLength={300} value={nota} disabled={busy} onChange={(e) => setNota(e.target.value)} />
+      <textarea rows={2} maxLength={300} placeholder="Ej. Graduación promoción XXIV hangar norte" value={nota} disabled={busy} onChange={(e) => setNota(e.target.value)} />
+
+      <div style={{ marginTop: 8, padding: '8px 10px', borderRadius: 8, background: '#F8FAFC', border: '1px solid #E2E8F0' }}>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
+          <input type="checkbox" checked={crearAlbum} disabled={busy} onChange={(e) => setCrearAlbum(e.target.checked)} />
+          Crear álbum en El Repositorio con esta subida
+        </label>
+        {crearAlbum && (
+          <input style={{ marginTop: 6 }} disabled={busy} maxLength={100}
+            placeholder={tituloAlbumSugerido}
+            value={albumTitulo}
+            onChange={(e) => setAlbumTitulo(e.target.value)} />
+        )}
+      </div>
 
       <div className={`drop ${over ? 'over' : ''}`} onClick={() => !busy && input.current.click()}
         onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
@@ -170,12 +236,28 @@ export default function SubirModal({ evento, onClose, onDone }) {
         </div>
       )}
 
+      {stats.bytes > 1073741824 && !busy && (
+        <div className="mut" style={{ marginTop: 6, padding: '6px 10px', background: '#FEF3C7', color: '#92400E', borderRadius: 8, fontSize: 12.5 }}>
+          ⚠ Lote grande ({fmtTam(stats.bytes)}): usa Wi-Fi, mantén la pantalla encendida o súbelo desde Chrome en PC para mayor velocidad.
+        </div>
+      )}
+      {busy && (
+        <div className="mut" style={{ marginTop: 6, fontSize: 12.5 }}>
+          ⏳ Subiendo con reintentos automáticos… <b>No bloquees la pantalla ni cambies de app.</b>
+        </div>
+      )}
       {(busy || pct > 0) && <div className="bar"><i style={{ width: pct + '%' }} /></div>}
       {fin && (
         <div className={nErr ? 'err' : 'ok-card'} style={{ marginTop: 10 }}>
           {nErr
             ? <>⚠ {nOk} archivo(s) registrados y <b>{nErr} fallaron</b> (marcados con ❌). Puedes reintentar solo los fallidos.</>
             : <>✅ {nOk} archivo(s) registrados en El Repositorio con su código ARC. {items.some((i) => i.duplicado) && 'Algunos ya existían (mismo contenido): se reutiliza el código.'}</>}
+          {albumCreado && (
+            <div style={{ marginTop: 6, fontSize: 12.5 }}>
+              📁 Álbum creado: <b>{albumCreado.titulo}</b> ({albumCreado.total} archivo(s)) ·{' '}
+              <a href={albumCreado.url} target="_blank" rel="noreferrer">Abrir álbum</a>
+            </div>
+          )}
         </div>
       )}
       {err && <div className="err">{err}</div>}

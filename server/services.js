@@ -20,14 +20,14 @@ export const newArc = () => 'ARC-' + crypto.randomBytes(5).toString('hex').toUpp
  * código ARC y fila arc_documentos con metadatos.
  * seccion: 'crudo' | 'terminado'. El nombre original solo se conserva como metadato.
  */
-export async function repositorioUpload({ buffer, originalname, mimetype, seccion = 'crudo', sede, curso, destino, estrellas = null, campos = {} }) {
+export async function repositorioUpload({ buffer, originalname, mimetype, seccion = 'crudo', sede, curso, destino, descripcion = '', estrellas = null, campos = {} }) {
   if (LIVE) throw new Error('live: conectar gcs_archive / gcs_save_attachment de ÉTER');
   const sha = crypto.createHash('sha256').update(buffer).digest('hex');
   const clave = `${seccion}:${destino || ''}:${sha}`;
   if (index.has(clave)) return { ...docs.get(index.get(clave)), duplicado: true };
 
   const ocupado = new Set(db.docs.map((d) => `${d.ruta}/${d.nombre_final}`));
-  const plan = planArchivo({ sede, curso, originalname, seccion, destino, existe: (n, c) => ocupado.has(`${c}/${n}`) });
+  const plan = planArchivo({ sede, curso, originalname, seccion, destino, descripcion, existe: (n, c) => ocupado.has(`${c}/${n}`) });
   const arc = newArc();
   const dir = path.join(STORAGE, ...plan.carpeta.split('/'));
   fs.mkdirSync(dir, { recursive: true });

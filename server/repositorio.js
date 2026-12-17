@@ -54,7 +54,11 @@ export const shortId = () => Array.from({ length: 5 }, () => ALFABETO[crypto.ran
  *          'terminado' → 02_Material_Terminado_Studio/{destino}   (aprobado en Studio)
  * existe(nombreFinal, carpeta) evita colisiones de SHORT_ID.
  */
-export function planArchivo({ sede, curso, originalname, seccion = 'crudo', destino, existe = () => false, fecha = new Date() }) {
+const slugDescripcion = (txt) => String(txt || '')
+  .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  .toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 28);
+
+export function planArchivo({ sede, curso, originalname, seccion = 'crudo', destino, descripcion = '', existe = () => false, fecha = new Date() }) {
   const carpetaSede = SEDE_CARPETA[sede];
   if (!carpetaSede) throw new ErrorRepo(`Sede sin carpeta en El Repositorio: ${sede}`);
   const c = normCurso(curso);
@@ -72,8 +76,10 @@ export function planArchivo({ sede, curso, originalname, seccion = 'crudo', dest
   } else throw new ErrorRepo('Sección inválida');
 
   const sufijo = seccion === 'crudo' ? 'CRUDO' : 'FINAL';
+  const desc = slugDescripcion(descripcion);
+  const mid = desc ? `${desc}_${info.token}-${sufijo}` : `${info.token}-${sufijo}`;
   let nombre;
-  do nombre = `${COD_SEDE[sede]}_${c.toUpperCase()}_${info.token}-${sufijo}_${fechaYMD(fecha)}_${shortId()}.${info.ext}`;
+  do nombre = `${COD_SEDE[sede]}_${c.toUpperCase()}_${mid}_${fechaYMD(fecha)}_${shortId()}.${info.ext}`;
   while (existe(nombre, carpeta));
   return { carpeta, nombre, original, tipo_archivo: info.tipo, curso: c, estado_produccion: { crudo: 'crudo_puro', entrega: 'producido_sede', terminado: 'producido_limpio' }[seccion] };
 }

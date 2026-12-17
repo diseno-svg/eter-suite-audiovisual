@@ -397,6 +397,20 @@ try {
   assert.equal((await call('POST', '/api/repositorio/ingesta/confirmar', { uploadSessionId: sR.uploadSessionId }, pub.token)).s, 404, 'la sesión no se reutiliza');
   assert.equal(fs.readdirSync(path.join(DATA_DIR, 'tmp_uploads')).length, 1, 'solo queda la sesión abandonada a propósito (vence y se limpia sola); las confirmadas no dejan temporales');
 
+  // ---- Nombre descriptivo + álbum automático en subida + álbum de contenido publicado en redes ----
+  const upDesc1 = await call('POST', '/api/repositorio/upload', null, pub.token, mk({ curso: 'TDC', evento_tipo: 'Graduación', album_titulo: 'Graduación TDC Valencia' }, 'acto1.jpg', jpg({ ancho: 800, alto: 600, sal: 11 })));
+  assert.equal(upDesc1.s, 201);
+  assert.match(upDesc1.j.docs[0].nombre_final, /^VLN_TDC_GRADUACION_FOTO-CRUDO_\d{8}_[A-Z2-9]{5}\.jpg$/);
+  assert.ok(upDesc1.j.album?.codigo, 'crea álbum automático en la subida');
+  const upDesc2 = await call('POST', '/api/repositorio/upload', null, pub.token, mk({ curso: 'TDC', evento_tipo: 'Graduación', album_codigo: upDesc1.j.album.codigo }, 'acto2.jpg', jpg({ ancho: 800, alto: 600, sal: 12 })));
+  assert.equal(upDesc2.s, 201);
+  assert.equal(upDesc2.j.album.total, 2, 'segundo lote se suma al mismo álbum');
+
+  const albsCco = (await call('GET', '/api/albumes', null, cco.token)).j;
+  const albRedes = albsCco.find((a) => a.codigo === 'REDES-SOCIALES-IDEA');
+  assert.ok(albRedes, 'existe el álbum institucional de contenido publicado en redes');
+  assert.ok(albRedes.arcs.length >= 1, 'contiene las piezas publicadas en redes');
+
   const saved = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'db.json'), 'utf8'));
   assert.equal(saved.tareas.find((x) => x.id === t.id).estado, ESTADOS.APROBADO, 'persistido en db.json');
   assert.ok(saved.docs.some((d) => d.arc === arc), 'documento persistido');

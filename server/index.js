@@ -179,19 +179,22 @@ async function procesarSubida(req, res, files) {
     if (req.user.rol === ROLES.PUBLICISTA && t.sede !== req.user.sede) return res.status(403).json({ error: 'Otra sede' });
     if (!files?.length) return res.status(400).json({ error: 'Sin archivos' });
     const cursosExtra = parseCursosExtra(req.body.cursos_extra, t.curso);
+    const eventoTipo = String(req.body.evento_tipo || '').trim().slice(0, 60);
+    const nota = String(req.body.nota || '').trim().slice(0, 300);
+    const descripcion = eventoTipo || String(req.body.album_titulo || '').trim();
     // Flujo A (con tarea): pieza final de la sede → Entregas_Sede. Flujo B (sin tarea): crudo/B-roll → 01_Crudo_Bruto.
     const seccion = t.id ? 'entrega' : 'crudo';
     // Validar TODO antes de escribir nada (ruta, formato, curso, tipo declarado vs. real). Fotos y videos pueden venir mezclados.
     for (const f of files) {
-      const plan = planArchivo({ sede: t.sede, curso: t.curso, originalname: f.originalname, seccion });
+      const plan = planArchivo({ sede: t.sede, curso: t.curso, originalname: f.originalname, seccion, descripcion });
       const declarado = { Video: 'Videos', Foto: 'Fotos' }[req.body.tipo];
       if (declarado && declarado !== plan.tipo_archivo) return res.status(400).json({ error: `"${plan.original}" no es ${req.body.tipo}` });
     }
     const docs = [];
     for (const f of files) {
       const d = await svc.repositorioUpload({
-        buffer: fs.readFileSync(f.path), originalname: f.originalname, mimetype: f.mimetype, seccion, sede: t.sede, curso: t.curso,
-        campos: { creador: req.user.nombre, tarea_id: t.id || null, nota: (req.body.nota || '').slice(0, 300), cursos_etiquetas: cursosExtra },
+        buffer: fs.readFileSync(f.path), originalname: f.originalname, mimetype: f.mimetype, seccion, sede: t.sede, curso: t.curso, descripcion,
+        campos: { creador: req.user.nombre, tarea_id: t.id || null, nota, evento_tipo: eventoTipo, cursos_etiquetas: cursosExtra },
       });
       if (d.duplicado && cursosExtra.length) { // mismo contenido ya archivado: se suman las etiquetas, sin duplicar el archivo
         const orig = svc.getDoc(d.arc);
@@ -205,8 +208,21 @@ async function procesarSubida(req, res, files) {
       t.estado = ESTADOS.APROBADO; t.feedback = '';
       try { await svc.airtableTareaStatus({ tarea_id: t.id, estado: t.estado, arc: t.arcs }); } catch (e) { console.error(e.message); }
     }
+    let album = null;
+    const albumTitulo = String(req.body.album_titulo || '').trim().slice(0, 100);
+    const albumCodigo = String(req.body.album_codigo || '').trim();
+    if (albumCodigo || albumTitulo) {
+      album = vincularAlbumSubida({
+        codigo: albumCodigo,
+        titulo: albumTitulo,
+        sede: t.sede,
+        curso: [t.curso, ...cursosExtra].join('+'),
+        arcs: docs.map((d) => d.arc),
+        creador: req.user.nombre,
+      });
+    }
     persist();
-    res.status(201).json({ docs });
+    res.status(201).json({ docs, ...(album ? { album: { codigo: album.codigo, titulo: album.titulo, total: album.arcs.length, url: `/album/${album.codigo}` } } : {}) });
   } catch (e) { res.status(e instanceof ErrorRepo ? 400 : 500).json({ error: e.message }); }
 }
 
@@ -274,12 +290,12 @@ app.put('/api/mock-gcs/:id', express.raw({ type: () => true, limit: '64mb' }), (
 });
 
 app.post('/api/repositorio/ingesta/confirmar', auth(), async (req, res) => {
-  const { uploadSessionId, nombreOriginal, contentType, byteSize, cursoCodigo, cursos_extra, nota, tarea_id, sede } = req.body || {};
+  const { uploadSessionId, nombreOriginal, contentType, byteSize, cursoCodigo, cursos_extra, nota, evento_tipo, album_titulo, album_codigo, tarea_id, sede } = req.body || {};
   const s = directas.get(uploadSessionId);
   if (!s || s.user !== req.user.nombre) return res.status(404).json({ error: 'Sesión de subida no encontrada o vencida.' });
   const real = fs.existsSync(s.path) ? fs.statSync(s.path).size : 0;
   if (real !== s.byteSize || (byteSize != null && Number(byteSize) !== real)) return res.status(400).json({ error: `Subida incompleta: ${real} de ${s.byteSize} bytes recibidos.` });
-  req.body = { tarea_id, curso: cursoCodigo, sede, nota, cursos_extra };
+  req.body = { tarea_id, curso: cursoCodigo, sede, nota, cursos_extra, evento_tipo, album_titulo, album_codigo };
   const file = { path: s.path, originalname: nombreOriginal || s.filename, mimetype: contentType || s.contentType };
   try { await procesarSubida(req, res, [file]); }
   finally { directas.delete(s.id); limpiarTmp([file]); }
@@ -574,6 +590,7 @@ app.post('/api/publicador/meta-publish', auth([ROLES.CCO]), async (req, res) => 
     const registro = { ...pub, autorizado_por: req.user.nombre };
     p.publicaciones_redes = [...(p.publicaciones_redes || []), registro];
     if (!p.publicado) p.publicado = { por: req.user.nombre, fecha: pub.publicado_en, canal };
+    agregarAAlbumRedes(p.arc, { usuario: req.user.nombre });
     audit.push({ ts: pub.publicado_en, user: req.user.nombre, accion: 'meta_publish_rt66', pieza: p.arc, canal, publish_id: pub.publish_id });
     persist();
     res.status(201).json({ pieza: p, publicacion: registro });
@@ -619,6 +636,7 @@ app.post('/api/piezas/:id/publicado', auth([ROLES.CCO]), (req, res) => {
   const p = piezas.find((x) => x.id === Number(req.params.id));
   if (!p) return res.status(404).json({ error: 'No existe' });
   if (!p.publicado) p.publicado = { por: req.user.nombre, fecha: new Date().toISOString() };
+  agregarAAlbumRedes(p.arc, { usuario: req.user.nombre });
   audit.push({ ts: p.publicado.fecha, user: req.user.nombre, pieza: p.arc, accion: 'publicado' });
   persist();
   res.json(p);
@@ -657,6 +675,54 @@ app.get('/doc/:arc', conTicketOAuth, (req, res) => {
 // ---- Álbumes públicos para alumnos (solo lectura, sin login, sin exponer ÉTER) ----
 const SEDE_COD = { Valencia: 'VLN', Maracaibo: 'MAR', Barquisimeto: 'BRM', Charallave: 'CHL', Caracas: 'CCS', 'San Cristóbal': 'SCI', Margarita: 'PMV', CCO: 'CCO' };
 const albumVigente = (a) => a && a.activo !== false && (!a.expira_en || new Date(a.expira_en).getTime() > Date.now());
+
+function vincularAlbumSubida({ codigo, titulo, sede, curso, arcs, creador }) {
+  const ids = [...new Set((arcs || []).filter(Boolean))];
+  let a = codigo ? albumes.find((x) => x.codigo === codigo && albumVigente(x)) : null;
+  if (a) {
+    a.arcs = [...new Set([...(a.arcs || []), ...ids])];
+    return a;
+  }
+  const fecha = new Date().toISOString().slice(0, 10);
+  const cod = `${SEDE_COD[sede] || 'IDEA'}-${String(curso || 'GEN').replace(/[^A-Z0-9]/gi, '').toUpperCase().slice(0, 8)}-${fecha.replace(/-/g, '')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+  a = {
+    codigo: cod,
+    titulo: String(titulo || `${curso} · ${sede}`).trim().slice(0, 100),
+    sede, curso, fecha, arcs: ids,
+    creado_por: creador,
+    creado_en: new Date().toISOString(),
+    expira_en: new Date(Date.now() + 30 * 86400 * 1000).toISOString(),
+    activo: true,
+  };
+  albumes.push(a);
+  audit.push({ ts: a.creado_en, user: creador, accion: 'album_subida_creado', codigo: cod, archivos: ids.length });
+  return a;
+}
+
+function agregarAAlbumRedes(arc, { usuario }) {
+  if (!arc || !svc.getDoc(arc)) return null;
+  const CODIGO = 'REDES-SOCIALES-IDEA';
+  let a = albumes.find((x) => x.codigo === CODIGO);
+  if (!a) {
+    a = {
+      codigo: CODIGO,
+      titulo: 'Contenido Publicado en Redes Sociales',
+      tipo: 'redes_sociales',
+      sede: 'CCO',
+      curso: 'Institucional',
+      fecha: new Date().toISOString().slice(0, 10),
+      arcs: [],
+      creado_por: usuario || 'CCO',
+      creado_en: new Date().toISOString(),
+      expira_en: null,
+      activo: true,
+    };
+    albumes.push(a);
+  }
+  if (!a.arcs.includes(arc)) a.arcs.push(arc);
+  a.activo = true;
+  return a;
+}
 
 app.get('/api/albumes', auth(), (req, res) => {
   const esPub = req.user.rol === ROLES.PUBLICISTA;

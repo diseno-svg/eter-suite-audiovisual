@@ -109,7 +109,8 @@ export const api = {
     return req('POST', '/api/repositorio/ingesta/confirmar', {
       uploadSessionId: ses.uploadSessionId, nombreOriginal: file.name, contentType, byteSize: file.size,
       cursoCodigo: extra.curso, tarea_id: extra.tarea_id, sede: extra.sede, nota: extra.nota, cursos_extra: extra.cursos_extra,
-    }).then((doc) => ({ docs: doc.docs }));
+      evento_tipo: extra.evento_tipo, album_titulo: extra.album_titulo, album_codigo: extra.album_codigo,
+    }).then((doc) => ({ docs: doc.docs, album: doc.album }));
   },
   status: (tarea_id, estado, extra = {}) => req('POST', '/api/airtable/tarea-status', { tarea_id, estado, ...extra }),
   guion: (curso, tema) => req('POST', '/api/mentor/guion', { curso, tema }),
