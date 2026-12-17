@@ -65,7 +65,7 @@ export const api = {
    * con reanudación  3) confirmar en El Repositorio. Devuelve { docs: [doc] } igual que upload().
    */
   async subidaDirecta(file, extra = {}, onProgress = () => {}) {
-    const contentType = file.type || (/\.mov$/i.test(file.name) ? 'video/quicktime' : /\.mp4$/i.test(file.name) ? 'video/mp4' : /\.png$/i.test(file.name) ? 'image/png' : /\.hei[cf]$/i.test(file.name) ? 'image/heic' : 'image/jpeg');
+    const contentType = file.type || (/\.mov$/i.test(file.name) ? 'video/quicktime' : /\.mp4$/i.test(file.name) ? 'video/mp4' : /\.png$/i.test(file.name) ? 'image/png' : /\.hei[cf]$/i.test(file.name) ? 'image/heic' : /\.(nef|cr2|cr3|arw|dng)$/i.test(file.name) ? 'application/octet-stream' : 'image/jpeg');
     const resumable = file.size > DIRECTA_RESUMABLE_DESDE;
     const ses = await req('POST', '/api/repositorio/ingesta/signed-url', {
       filename: file.name, contentType, byteSize: file.size, resumable,

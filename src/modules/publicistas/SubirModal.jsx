@@ -13,10 +13,10 @@ export const EVENTOS_TIPO = [
 
 const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Fotos y videos pueden mezclarse en la misma selección (extensiones explícitas: lo que el Repositorio acepta).
-const RX_VALIDO = /\.(jpe?g|png|heic|heif|mp4|mov)$/i;
+// Fotos (incluye RAW de cámara) y videos pueden mezclarse en la misma selección.
+const RX_VALIDO = /\.(jpe?g|png|heic|heif|nef|cr2|cr3|arw|dng|mp4|mov)$/i;
 const RX_VIDEO = /\.(mp4|mov)$/i;
-const ACCEPT = '.jpg,.jpeg,.png,.heic,.heif,.mp4,.mov';
+const ACCEPT = '.jpg,.jpeg,.png,.heic,.heif,.nef,.cr2,.cr3,.arw,.dng,.mp4,.mov';
 
 // Cola de subida por bloques: el servidor admite hasta 30 archivos por petición y un proxy (Cloud Run HTTP/1)
 // puede limitar cada petición a ~32 MB; por eso se corta por cantidad Y por tamaño.
@@ -222,7 +222,7 @@ export default function SubirModal({ evento, onClose, onDone }) {
         <div style={{ fontSize: 30 }}>⬆</div>
         {items.length
           ? <b>{stats.total} archivos seleccionados · 📷 {stats.fotos} fotos · 🎬 {stats.videos} videos · {fmtTam(stats.bytes)}</b>
-          : <>Arrastra aquí o haz clic para elegir<div className="mut">Fotos y videos juntos · {ACCEPT} · resolución original</div></>}
+          : <>Arrastra aquí o haz clic para elegir<div className="mut">Fotos, RAW de cámara (.nef, .cr2, .arw, .dng) y videos juntos · resolución original</div></>}
         <input ref={input} type="file" hidden multiple accept={ACCEPT} onChange={(e) => { add(e.target.files); e.target.value = ''; }} />
       </div>
 

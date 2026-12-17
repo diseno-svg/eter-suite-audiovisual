@@ -38,6 +38,7 @@ export function infoArchivo(nombre) {
   if (e === 'mp4' || e === 'mov') return { ext: e, tipo: 'Videos', token: 'VIDEO' };
   if (e === 'jpg' || e === 'jpeg') return { ext: 'jpg', tipo: 'Fotos', token: 'FOTO' };
   if (e === 'png' || e === 'heic' || e === 'heif') return { ext: e, tipo: 'Fotos', token: 'FOTO' };
+  if (['nef', 'cr2', 'cr3', 'arw', 'dng'].includes(e)) return { ext: e, tipo: 'Fotos', token: 'RAW' };
   return null;
 }
 
@@ -65,7 +66,7 @@ export function planArchivo({ sede, curso, originalname, seccion = 'crudo', dest
   if (!c) throw new ErrorRepo(`Curso inválido: ${curso}`);
   const original = sanitizarNombre(originalname);
   const info = infoArchivo(original);
-  if (!info) throw new ErrorRepo(`Formato no permitido (${original}). Solo .mp4, .mov, .jpg`);
+  if (!info) throw new ErrorRepo(`Formato no permitido (${original}). Solo .mp4, .mov, .jpg, .png, .heic o RAW (.nef, .cr2, .cr3, .arw, .dng)`);
 
   let carpeta;
   if (seccion === 'crudo') carpeta = `${RAIZ_PAUTAS}/${carpetaSede}/01_Crudo_Bruto/${info.tipo}/${c}`;

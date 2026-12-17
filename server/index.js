@@ -664,7 +664,11 @@ const conTicketOAuth = (req, res, next) => {
   if (t && t.exp > Date.now() && t.arc === req.params.arc) return next();
   return auth()(req, res, next);
 };
-const MIME = { '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.heic': 'image/heic', '.heif': 'image/heif' };
+const MIME = {
+  '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.heic': 'image/heic', '.heif': 'image/heif',
+  '.nef': 'image/x-nikon-nef', '.cr2': 'image/x-canon-cr2', '.cr3': 'image/x-canon-cr3', '.arw': 'image/x-sony-arw', '.dng': 'image/x-adobe-dng',
+};
 app.get('/doc/:arc', conTicketOAuth, (req, res) => {
   const f = svc.rutaFisica(req.params.arc);
   if (!f || !fs.existsSync(f)) return res.status(404).json({ error: 'No encontrado' });

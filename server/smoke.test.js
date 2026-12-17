@@ -405,6 +405,9 @@ try {
   const upDesc2 = await call('POST', '/api/repositorio/upload', null, pub.token, mk({ curso: 'TDC', evento_tipo: 'Graduación', album_codigo: upDesc1.j.album.codigo }, 'acto2.jpg', jpg({ ancho: 800, alto: 600, sal: 12 })));
   assert.equal(upDesc2.s, 201);
   assert.equal(upDesc2.j.album.total, 2, 'segundo lote se suma al mismo álbum');
+  const upRaw = await call('POST', '/api/repositorio/upload', null, pub.token, mk({ curso: 'TDC', evento_tipo: 'Graduación' }, 'DSC_2295.NEF', Buffer.from('nikon-raw-mock')));
+  assert.equal(upRaw.s, 201);
+  assert.match(upRaw.j.docs[0].nombre_final, /^VLN_TDC_GRADUACION_RAW-CRUDO_\d{8}_[A-Z2-9]{5}\.nef$/);
 
   const albsCco = (await call('GET', '/api/albumes', null, cco.token)).j;
   const albRedes = albsCco.find((a) => a.codigo === 'REDES-SOCIALES-IDEA');
