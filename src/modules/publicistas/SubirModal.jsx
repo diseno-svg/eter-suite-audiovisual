@@ -48,6 +48,7 @@ export default function SubirModal({ evento, onClose, onDone }) {
   const [carrera, setCarrera] = useState(evento ? CARRERAS.find((c) => c[1] === evento.curso)?.[1] || 'Institucional' : 'PPA');
   const [extras, setExtras] = useState([]); // cursos adicionales (práctica conjunta): quedan como etiquetas
   const [eventoTipo, setEventoTipo] = useState('');
+  const [otroEvento, setOtroEvento] = useState(false);
   const [nota, setNota] = useState('');
   const [crearAlbum, setCrearAlbum] = useState(!evento);
   const [albumTitulo, setAlbumTitulo] = useState('');
@@ -185,10 +186,19 @@ export default function SubirModal({ evento, onClose, onDone }) {
       <label className="l">Tipo de evento / Etiqueta descriptiva (para nombrar y buscar)</label>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
         {EVENTOS_TIPO.map((ev) => (
-          <button key={ev} type="button" disabled={busy} className={eventoTipo === ev ? 'gold' : ''} style={{ padding: '4px 10px', fontSize: 12.5 }}
-            onClick={() => setEventoTipo((p) => (p === ev ? '' : ev))}>
-            {eventoTipo === ev ? '✓ ' : ''}{ev}</button>))}
+          <button key={ev} type="button" disabled={busy} className={!otroEvento && eventoTipo === ev ? 'gold' : ''} style={{ padding: '4px 10px', fontSize: 12.5 }}
+            onClick={() => { setOtroEvento(false); setEventoTipo((p) => (p === ev ? '' : ev)); }}>
+            {!otroEvento && eventoTipo === ev ? '✓ ' : ''}{ev}</button>))}
+        <button type="button" disabled={busy} className={otroEvento ? 'gold' : ''} style={{ padding: '4px 10px', fontSize: 12.5 }}
+          onClick={() => { setOtroEvento((v) => !v); if (EVENTOS_TIPO.includes(eventoTipo)) setEventoTipo(''); }}>
+          {otroEvento ? '✓ Otro' : '+ Otro'}</button>
       </div>
+      {otroEvento && (
+        <input style={{ marginTop: 6 }} disabled={busy} maxLength={60}
+          placeholder="Escribe el evento (ej. Supervivencia, Bautizo, Simulador...)"
+          value={eventoTipo}
+          onChange={(e) => setEventoTipo(e.target.value)} />
+      )}
 
       <label className="l">Nota u observación (opcional)</label>
       <textarea rows={2} maxLength={300} placeholder="Ej. Graduación promoción XXIV hangar norte" value={nota} disabled={busy} onChange={(e) => setNota(e.target.value)} />
