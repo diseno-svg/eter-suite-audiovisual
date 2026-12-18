@@ -408,6 +408,11 @@ try {
   const upRaw = await call('POST', '/api/repositorio/upload', null, pub.token, mk({ curso: 'TDC', evento_tipo: 'Graduación' }, 'DSC_2295.NEF', Buffer.from('nikon-raw-mock')));
   assert.equal(upRaw.s, 201);
   assert.match(upRaw.j.docs[0].nombre_final, /^VLN_TDC_GRADUACION_RAW-CRUDO_\d{8}_[A-Z2-9]{5}\.nef$/);
+  const edAlb = await call('PATCH', `/api/albumes/${upDesc1.j.album.codigo}`, { titulo: 'Graduación TDC Valencia 2026', agregar_arcs: [upRaw.j.docs[0].arc] }, pub.token);
+  assert.equal(edAlb.s, 200);
+  assert.equal(edAlb.j.titulo, 'Graduación TDC Valencia 2026');
+  assert.equal(edAlb.j.total, 3);
+  assert.ok(edAlb.j.rutas.some((r) => r.includes('01_Crudo_Bruto/Fotos/TDC')), 'devuelve la ruta física donde están guardados');
 
   const albsCco = (await call('GET', '/api/albumes', null, cco.token)).j;
   const albRedes = albsCco.find((a) => a.codigo === 'REDES-SOCIALES-IDEA');

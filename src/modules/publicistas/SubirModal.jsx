@@ -1,4 +1,4 @@
-﻿import React, { useState, useRef, useMemo } from 'react';
+﻿import React, { useState, useRef, useMemo, useEffect } from 'react';
 import { api } from '../../api.js';
 import { cursoLabel } from '../../../shared/constants.js';
 
@@ -51,6 +51,9 @@ export default function SubirModal({ evento, onClose, onDone }) {
   const [otroEvento, setOtroEvento] = useState(false);
   const [nota, setNota] = useState('');
   const [crearAlbum, setCrearAlbum] = useState(!evento);
+  const [albumModo, setAlbumModo] = useState('nuevo'); // 'nuevo' | 'existente'
+  const [albumExistentes, setAlbumExistentes] = useState([]);
+  const [albumSeleccionado, setAlbumSeleccionado] = useState('');
   const [albumTitulo, setAlbumTitulo] = useState('');
   const [albumCreado, setAlbumCreado] = useState(null);
   const [items, setItems] = useState([]); // { id, file, estado: pendiente|subiendo|ok|error, arc, error }
@@ -63,6 +66,12 @@ export default function SubirModal({ evento, onClose, onDone }) {
   const input = useRef();
   const seq = useRef(0);
   const albumCodigoRef = useRef('');
+
+  useEffect(() => {
+    api.albumes().then((list) => {
+      if (Array.isArray(list)) setAlbumExistentes(list.filter((a) => a.tipo !== 'redes_sociales'));
+    }).catch(() => {});
+  }, []);
 
   const stats = useMemo(() => {
     const fotos = items.filter((i) => !RX_VIDEO.test(i.file.name)).length;
@@ -98,7 +107,9 @@ export default function SubirModal({ evento, onClose, onDone }) {
     const ids = lote.map((i) => i.id);
     const bytesLote = lote.reduce((a, i) => a + i.file.size, 0);
     patch(ids, { estado: 'subiendo', error: '' });
-    const tituloFinal = crearAlbum ? (albumTitulo.trim() || tituloAlbumSugerido) : '';
+    const usarExistente = crearAlbum && albumModo === 'existente' && albumSeleccionado;
+    const tituloFinal = crearAlbum && !usarExistente ? (albumTitulo.trim() || tituloAlbumSugerido) : '';
+    const codigoFinal = usarExistente ? albumSeleccionado : albumCodigoRef.current;
     const extra = {
       tarea_id: evento?.id,
       curso: carrera,
@@ -106,7 +117,7 @@ export default function SubirModal({ evento, onClose, onDone }) {
       evento_tipo: eventoTipo,
       cursos_extra: extras.filter((c) => c !== carrera).join(','),
       ...(tituloFinal ? { album_titulo: tituloFinal } : {}),
-      ...(albumCodigoRef.current ? { album_codigo: albumCodigoRef.current } : {}),
+      ...(codigoFinal ? { album_codigo: codigoFinal } : {}),
     };
     const onProg = (p) => setPct(Math.round(((hechosBytes + (bytesLote * p) / 100) / totalBytes) * 100));
     const directa = lote.length === 1 && lote[0].file.size >= UMBRAL_DIRECTA;
@@ -206,13 +217,32 @@ export default function SubirModal({ evento, onClose, onDone }) {
       <div style={{ marginTop: 8, padding: '8px 10px', borderRadius: 8, background: '#F8FAFC', border: '1px solid #E2E8F0' }}>
         <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>
           <input type="checkbox" checked={crearAlbum} disabled={busy} onChange={(e) => setCrearAlbum(e.target.checked)} />
-          Crear álbum en El Repositorio con esta subida
+          Guardar en álbum de El Repositorio
         </label>
         {crearAlbum && (
-          <input style={{ marginTop: 6 }} disabled={busy} maxLength={100}
-            placeholder={tituloAlbumSugerido}
-            value={albumTitulo}
-            onChange={(e) => setAlbumTitulo(e.target.value)} />
+          <div style={{ marginTop: 6 }}>
+            {albumExistentes.length > 0 && (
+              <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+                <button type="button" disabled={busy} className={albumModo === 'nuevo' ? 'gold' : ''} style={{ padding: '3px 10px', fontSize: 12 }}
+                  onClick={() => setAlbumModo('nuevo')}>➕ Álbum nuevo</button>
+                <button type="button" disabled={busy} className={albumModo === 'existente' ? 'gold' : ''} style={{ padding: '3px 10px', fontSize: 12 }}
+                  onClick={() => { setAlbumModo('existente'); if (!albumSeleccionado && albumExistentes[0]) setAlbumSeleccionado(albumExistentes[0].codigo); }}>
+                  📁 Agregar a existente ({albumExistentes.length})</button>
+              </div>
+            )}
+            {albumModo === 'existente' && albumExistentes.length > 0 ? (
+              <select disabled={busy} value={albumSeleccionado} onChange={(e) => setAlbumSeleccionado(e.target.value)}>
+                {albumExistentes.map((a) => (
+                  <option key={a.codigo} value={a.codigo}>{a.titulo} ({a.total ?? a.arcs?.length ?? 0} archivos)</option>
+                ))}
+              </select>
+            ) : (
+              <input disabled={busy} maxLength={100}
+                placeholder={tituloAlbumSugerido}
+                value={albumTitulo}
+                onChange={(e) => setAlbumTitulo(e.target.value)} />
+            )}
+          </div>
         )}
       </div>
 

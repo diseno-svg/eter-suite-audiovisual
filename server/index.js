@@ -732,9 +732,41 @@ app.get('/api/albumes', auth(), (req, res) => {
   const esPub = req.user.rol === ROLES.PUBLICISTA;
   const lista = albumes
     .filter((a) => albumVigente(a) && (!esPub || a.sede === req.user.sede))
-    .slice().reverse()
-    .map((a) => ({ ...a, url: `/album/${a.codigo}` }));
+    .map((a) => {
+      const docs = (a.arcs || []).map((id) => svc.getDoc(id)).filter(Boolean);
+      const rutas = [...new Set(docs.map((d) => d.ruta).filter(Boolean))];
+      return { ...a, total: a.arcs?.length || 0, rutas, url: `/album/${a.codigo}` };
+    })
+    .sort((a, b) => b.total - a.total || (b.creado_en || '').localeCompare(a.creado_en || ''));
   res.json(lista);
+});
+
+app.patch('/api/albumes/:codigo', auth(), (req, res) => {
+  const a = albumes.find((x) => x.codigo === req.params.codigo && albumVigente(x));
+  if (!a) return res.status(404).json({ error: 'Álbum no encontrado' });
+  const esPub = req.user.rol === ROLES.PUBLICISTA;
+  if (esPub && a.sede !== req.user.sede) return res.status(403).json({ error: 'Sin permiso' });
+  const { titulo, agregar_arcs, quitar_arcs } = req.body || {};
+  if (titulo !== undefined) {
+    const t = String(titulo).trim().slice(0, 100);
+    if (!t) return res.status(400).json({ error: 'El título no puede quedar vacío' });
+    a.titulo = t;
+  }
+  if (Array.isArray(agregar_arcs) && agregar_arcs.length) {
+    const validos = agregar_arcs
+      .map((id) => svc.getDoc(String(id || '').trim()))
+      .filter((d) => d && (!esPub || (d.sede === req.user.sede && d.seccion !== 'terminado')))
+      .map((d) => d.arc);
+    a.arcs = [...new Set([...(a.arcs || []), ...validos])];
+  }
+  if (Array.isArray(quitar_arcs) && quitar_arcs.length) {
+    const quitar = new Set(quitar_arcs.map((x) => String(x || '').trim()));
+    a.arcs = (a.arcs || []).filter((id) => !quitar.has(id));
+  }
+  audit.push({ ts: new Date().toISOString(), user: req.user.nombre, accion: 'album_editado', codigo: a.codigo, total: a.arcs.length });
+  persist();
+  const rutas = [...new Set(a.arcs.map((id) => svc.getDoc(id)?.ruta).filter(Boolean))];
+  res.json({ ...a, total: a.arcs.length, rutas, url: `/album/${a.codigo}` });
 });
 
 app.post('/api/albumes', auth(), (req, res) => {

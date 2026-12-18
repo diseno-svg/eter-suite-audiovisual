@@ -126,6 +126,7 @@ export const api = {
   marcarPublicado: (id) => req('POST', `/api/piezas/${id}/publicado`),
   albumes: () => req('GET', '/api/albumes'),
   crearAlbum: (body) => req('POST', '/api/albumes', body),
+  editarAlbum: (codigo, body) => req('PATCH', `/api/albumes/${encodeURIComponent(codigo)}`, body),
   revocarAlbum: (codigo) => req('DELETE', `/api/albumes/${encodeURIComponent(codigo)}`),
   albumPublico: async (codigo) => {
     const r = await fetch(`/api/public/album/${encodeURIComponent(codigo)}`);
